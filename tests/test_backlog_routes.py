@@ -11,6 +11,7 @@ from auto_router.event_outbox import EventOutbox
 from auto_router.models import ModelConfig, PolicyProfile, PolicyStage, ProviderConfig, StagePurpose
 from auto_router.policy import PolicyEngine
 from auto_router.quota import InMemoryQuotaManager
+from auto_router.security import require_admin
 
 class _FakePolicyState:
     def __init__(self, event_outbox: EventOutbox) -> None:
@@ -108,6 +109,8 @@ def test_backlog_burn_down_uses_real_dispatch_path(monkeypatch, tmp_path) -> Non
 def test_dry_run_reports_no_model_execution(tmp_path) -> None:
     state = _FakePolicyState(EventOutbox(f"sqlite:///{tmp_path / 'router.sqlite3'}"))
     app = FastAPI()
+    # Exercise a successful authorized response; do not relax the deployed guard.
+    app.dependency_overrides[require_admin] = lambda: None
     register_backlog_routes(app, state)
     client = TestClient(app)
     response = client.post(
