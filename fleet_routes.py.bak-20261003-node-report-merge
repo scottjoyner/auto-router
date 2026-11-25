@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Pubsub-style fleet health/status over tailscale.
+
+Each fleet node runs ``fleet_node_reporter.py`` which gathers its local LM Studio
+library (``lms ls``), its currently-loaded models, and machine specs, then POSTs
+that self-report to ``POST /api/fleet/node-report`` on the router. The router
+aggregates the latest report per node, exposes it via ``GET /api/fleet/nodes``
+(the fleet-health view), and streams updates via ``GET /api/fleet/stream`` (SSE).
+
+This is the missing visibility layer: the router (and the orchestrator) finally
+knows *what each node actually has* — not just what is currently loaded — which is
+what lets the orchestrator mount/benchmark models on remote nodes it cannot
+enumerate directly.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import time
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
+from auto_router.model_value import build_value_matrix
+from auto_router.benchmark_planner import build_benchmark_plan
+from auto_router.quality_evidence import aggregate_quality
+from auto_router.loadout_optimizer import simulate_loadout
+from auto_router.fleet_health import build_health_plan
+
+router = APIRouter(prefix="/api/fleet", tags=["fleet"])
+
+# In-process aggregation. One router process, so module-level state is fine.
+_node_reports: dict[str, dict[str, Any]] = {}
+_sse_subscribers: list[asyncio.Queue] = []
+_STALE_SECONDS = 180
+
+
+def _publish(report: dict[str, Any]) -> None:
+    for q in list(_sse_subscribers):
+        try:
+            q.put_nowait(report)
+        except asyncio.QueueFull:
+            pass
+
+
+@router.post("/node-report")
+async def node_report(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    hostname = str(body.get("hostname") or body.get("host_name") or "unknown")
+    # Prefer the real connection source IP (the node's tailscale IP) so consumers
+    # can match reports to fleet nodes by IP, not just by (sometimes mismatched)
+    # hostname. Fall back to an explicitly-sent ip for non-socket transports.
+    src_ip = None
+    if request.client is not None:
+        src_ip = request.client.host
+    report = {
+        "hostname": hostname,
+        "ip": src_ip or body.get("ip"),
+        "library": body.get("library") or [],
+        "loaded": body.get("loaded") or [],
+        "capabilities": body.get("capabilities") or [],
+        "specs": body.get("specs") or {},
+        "disk": body.get("disk") or {},
+        "health": body.get("health") or {},
+        "note": body.get("note") or "",
+        "power_profile": str(body.get("power_profile") or "").lower(),
+        "power_model_class": str(body.get("power_model_class") or "").lower(),
+        "os": body.get("os"),
+        "received_at": int(time.time()),
+    }
+    _node_reports[hostname] = report
+    _publish(report)
+    # Best-effort redis pubsub fan-out for external consumers. ``app.state.redis``
+    # is only set when a redis client is configured (see lifespan); guard against
+    # it being absent so an in-process-only deployment never crashes (LLD §3.5 W-54).
+    redis = getattr(request.app.state, "redis", None)
+    if redis is not None:
+        try:
+            await redis.publish("fleet:node-report", _json_dumps(report))
+        except Exception:
+            pass
+    return {"ok": True, "hostname": hostname}
+
+
+@router.get("/nodes")
+async def nodes() -> dict[str, Any]:
+    now = int(time.time())
+    fresh = {
+        h: r for h, r in _node_reports.items()
+        if now - r.get("received_at", 0) < _STALE_SECONDS
+    }
+    return {"generated_at": now, "count": len(fresh), "nodes": list(fresh.values())}
+
+
+@router.get("/node/{hostname}")
+async def node(hostname: str) -> dict[str, Any]:
+    return _node_reports.get(hostname, {"error": "no report"})
+
+
+@router.get("/stream")
+async def stream() -> StreamingResponse:
+    q: asyncio.Queue = asyncio.Queue(maxsize=64)
+
+    async def event_gen():
+        _sse_subscribers.append(q)
+        try:
+            # Prime with the current snapshot so a new viewer sees state immediately.
+            for r in _node_reports.values():
+                yield f"data: {_json_dumps(r)}\n\n"
+            while True:
+                report = await q.get()
+                yield f"data: {_json_dumps(report)}\n\n"
+        finally:
+            if q in _sse_subscribers:
+                _sse_subscribers.remove(q)
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
+@router.get("/live-tailnet")
+async def live_tailnet() -> dict[str, Any]:
+    """Expose the router's live Tailscale identity source without admission semantics."""
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            ["tailscale", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if result.returncode != 0:
+            return {"source": "tailscale status --json", "status": "unavailable", "nodes": []}
+        payload = json.loads(result.stdout)
+    except Exception as exc:  # pragma: no cover - host command failure
+        return {"source": "tailscale status --json", "status": "unavailable", "error": str(exc)[:240], "nodes": []}
+
+    records: list[dict[str, Any]] = []
+    self_record = payload.get("Self") if isinstance(payload, dict) else None
+    peer_values = (payload.get("Peer") or {}).values() if isinstance(payload, dict) and isinstance(payload.get("Peer"), dict) else []
+    for peer in ([self_record] if isinstance(self_record, dict) else []) + [item for item in peer_values if isinstance(item, dict)]:
+        hostname = str(peer.get("HostName") or "").strip()
+        dns_name = str(peer.get("DNSName") or "").strip().rstrip(".")
+        if hostname == "funnel-ingress-node" or not (hostname or dns_name):
+            continue
+        records.append({
+            "hostname": hostname or dns_name.split(".", 1)[0],
+            "dns_name": dns_name,
+            "aliases": sorted({x for x in (hostname, dns_name.split(".", 1)[0]) if x}),
+            "tailscale_ips": [str(x) for x in (peer.get("TailscaleIPs") or [])],
+            "online": bool(peer.get("Online", False)),
+            "os": peer.get("OS"),
+            "tailscale_node_id": peer.get("ID"),
+        })
+    records.sort(key=lambda item: (not item["online"], item["hostname"].lower()))
+    return {"source": "tailscale status --json", "status": "live", "nodes": records}
+
+
+@router.get("/network-map")
+async def network_map(request: Request) -> dict[str, Any]:
+    """Return topology from the AssistX projection plus fresh node reports.
+
+    The router consumes graph state through its existing projection instead of
+    opening a second, hard-coded Neo4j connection from the request path.
+    """
+    router_state = getattr(request.app.state, "router_state", None)
+    context = getattr(router_state, "context", None)
+    context_nodes = getattr(context, "nodes", []) if context is not None else []
+    now = int(time.time())
+    nodes: list[dict[str, Any]] = []
+
+    for context_node in context_nodes:
+        report = _node_reports.get(context_node.node_id) or {}
+        received_at = int(report.get("received_at", 0))
+        report_is_fresh = received_at > 0 and now - received_at < _STALE_SECONDS
+        specs = report.get("specs") if isinstance(report.get("specs"), dict) else {}
+        disk = report.get("disk") if isinstance(report.get("disk"), dict) else {}
+        health = report.get("health") if isinstance(report.get("health"), dict) else {}
+        nodes.append(
+            {
+                "id": context_node.node_id,
+                "display_name": context_node.display_name or context_node.node_id,
+                "role": context_node.lane.value,
+                "note": getattr(context_node, "note", "") or report.get("note", ""),
+                "os": specs.get("platform") if report_is_fresh else None,
+                "online": bool(context_node.running and not context_node.is_blocked),
+                "capabilities": sorted(context_node.capabilities),
+                "ip": report.get("ip") if report_is_fresh else None,
+                "ram_gib": specs.get("ram_gib") if report_is_fresh else None,
+                "cpu": specs.get("cpu") if report_is_fresh else None,
+                "hardware": {
+                    "platform": specs.get("platform"),
+                    "cpu": specs.get("cpu") or specs.get("cpu_model"),
+                    "cpu_cores": specs.get("cpu_cores"),
+                    "ram_gib": specs.get("ram_gib") or specs.get("system_ram_gib"),
+                    "available_ram_gib": specs.get("available_ram_gib"),
+                    "gpu": specs.get("gpu"),
+                } if report_is_fresh else {},
+                "disk": disk if report_is_fresh else {},
+                "health": health if report_is_fresh else {},
+                "power_profile": report.get("power_profile") if report_is_fresh else None,
+                "all_models": report.get("library", []) if report_is_fresh else [],
+                "loaded_models": report.get("loaded", []) if report_is_fresh else [],
+                "report_received_at": received_at or None,
+                "report_fresh": report_is_fresh,
+            }
+        )
+
+    nodes.sort(key=lambda item: (not item["online"], str(item["id"])))
+    online_count = sum(1 for item in nodes if item["online"])
+    projection_status = (
+        context.projection_status()
+        if context is not None and hasattr(context, "projection_status")
+        else "missing"
+    )
+    return {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "source": "assistx-context-projection",
+        "projection_status": projection_status,
+        "summary": {
+            "node_count": len(nodes),
+            "online_count": online_count,
+            "offline_count": len(nodes) - online_count,
+        },
+        "nodes": nodes,
+    }
+
+
+@router.get("/value-matrix")
+async def value_matrix(request: Request, limit: int = 1000) -> dict[str, Any]:
+    """Return advisory model economics based on live reports and runtime evidence."""
+    router_state = getattr(request.app.state, "router_state", None)
+    ledger = getattr(router_state, "ledger", None)
+    samples = ledger.recent_runtime_samples(limit=max(1, min(limit, 5000))) if ledger else []
+    memory_store = getattr(router_state, "memory_store", None)
+    outcomes = memory_store.recent_outcomes(limit=limit) if memory_store else []
+    quality = aggregate_quality(outcomes)
+    result = build_value_matrix(_node_reports.values(), samples, quality)
+    result["generated_at"] = datetime.now(UTC).isoformat()
+    return result
+
+
+@router.get("/quality-evidence")
+async def quality_evidence(request: Request, limit: int = 1000) -> dict[str, Any]:
+    router_state = getattr(request.app.state, "router_state", None)
+    memory_store = getattr(router_state, "memory_store", None)
+    outcomes = memory_store.recent_outcomes(limit=limit) if memory_store else []
+    return aggregate_quality(outcomes)
+
+
+@router.get("/benchmark-plan")
+async def benchmark_plan(request: Request, limit: int = 1000) -> dict[str, Any]:
+    router_state = getattr(request.app.state, "router_state", None)
+    ledger = getattr(router_state, "ledger", None)
+    memory_store = getattr(router_state, "memory_store", None)
+    samples = ledger.recent_runtime_samples(limit=limit) if ledger else []
+    quality = aggregate_quality(memory_store.recent_outcomes(limit=limit) if memory_store else [])
+    matrix = build_value_matrix(_node_reports.values(), samples, quality)
+    return build_benchmark_plan(matrix, quality)
+
+
+@router.get("/routing-regret")
+async def routing_regret(request: Request, limit: int = 100) -> dict[str, Any]:
+    router_state = getattr(request.app.state, "router_state", None)
+    ledger = getattr(router_state, "ledger", None)
+    if ledger is None:
+        return {"summary": {"decisions": 0, "completed": 0}, "items": []}
+    return ledger.counterfactual_summary(limit=limit)
+
+
+@router.get("/loadout-simulation")
+async def loadout_simulation(request: Request, limit: int = 1000) -> dict[str, Any]:
+    router_state = getattr(request.app.state, "router_state", None)
+    ledger = getattr(router_state, "ledger", None)
+    memory_store = getattr(router_state, "memory_store", None)
+    samples = ledger.recent_runtime_samples(limit=limit) if ledger else []
+    quality = aggregate_quality(memory_store.recent_outcomes(limit=limit) if memory_store else [])
+    matrix = build_value_matrix(_node_reports.values(), samples, quality)
+    return simulate_loadout(_node_reports.values(), matrix, quality)
+
+
+@router.get("/health-plan")
+async def health_plan(request: Request, limit: int = 500) -> dict[str, Any]:
+    router_state = getattr(request.app.state, "router_state", None)
+    ledger = getattr(router_state, "ledger", None)
+    memory_store = getattr(router_state, "memory_store", None)
+    samples = ledger.recent_runtime_samples(limit=limit) if ledger else []
+    quality = aggregate_quality(memory_store.recent_outcomes(limit=limit) if memory_store else [])
+    matrix = build_value_matrix(_node_reports.values(), samples, quality)
+    topology = await network_map(request)
+    return build_health_plan(topology, matrix, samples)
+
+
+def _json_dumps(obj: Any) -> str:
+    import json
+    return json.dumps(obj, default=str)
