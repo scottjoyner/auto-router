@@ -152,3 +152,13 @@ async def test_internal_assistx_service_bypasses_task_claim_lookup(monkeypatch):
 async def test_missing_executor_lineage_fails_closed():
     with pytest.raises(ExecutorClaimFenceError, match="lineage is missing"):
         await assert_executor_claim_current(_request(), _state())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status",[401,403,503])
+async def test_claim_status_transport_authority_error_is_typed(status):
+    _Client.response = _Response(status, {})
+    with pytest.raises(claim_fence.ExecutorClaimStatusUnavailable):
+        await assert_executor_claim_current(_request(assistx_executor={
+            "task_id":"task-1","claim_id":"claim-1","agent_id":"hermes-test","projection_generation":9
+        }), _state())

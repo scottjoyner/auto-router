@@ -169,3 +169,20 @@ def test_router_request_marks_sophia_model_local_only() -> None:
 
     assert request.local_only is True
     assert request.allow_cloud is False
+
+
+def test_health_retains_authority_outage_without_provider_circuits(monkeypatch):
+    import time
+    monkeypatch.setattr(main_module, "build_agentgateway_status", _fake_gateway_status)
+    state = _health_state(claim_fence_rejections=4, claim_status_last_failure=time.monotonic())
+    monkeypatch.setattr(main_module, "state", state)
+    result = asyncio.run(main_module.health())
+    assert result["open_circuits"] == 0
+    assert result["executor_claim_fence_rejections"] == 4
+    assert result["executor_claim_status_recent_failure"] is True
+    assert result["ok"] is False
+    state.claim_status_last_failure = time.monotonic() - 61
+    result = asyncio.run(main_module.health())
+    assert result["executor_claim_status_recent_failure"] is False
+    assert result["executor_claim_fence_rejections"] == 4
+    assert result["ok"] is True
