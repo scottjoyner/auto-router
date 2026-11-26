@@ -169,3 +169,44 @@ def test_router_request_marks_sophia_model_local_only() -> None:
 
     assert request.local_only is True
     assert request.allow_cloud is False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_claim_fence_failure_does_not_trip_provider_or_retry(monkeypatch, stream):
+    from unittest.mock import Mock, AsyncMock
+    from auto_router.claim_fence import ExecutorClaimFenceError
+    from auto_router.models import ModelConfig, ProviderConfig, ProviderCandidate, ExecutionPlan, ExecutionStage, StagePurpose
+    provider = ProviderConfig(name="fixture", type="lmstudio", base_url="http://localhost:1234/v1")
+    model = ModelConfig(alias="fixture-model", provider_model="fixture-model", capabilities={"chat"})
+    candidate = ProviderCandidate(provider=provider, model=model)
+    stage = ExecutionStage(purpose=StagePurpose.final, candidates=[candidate, candidate])
+    policy = Mock()
+    policy.plan.return_value = ExecutionPlan(profile_name="fixture", stages=[stage])
+    circuits = Mock()
+    circuits.allowed.return_value = True
+    quota = Mock()
+    quota.reserve.return_value = True
+    estimate = quota.estimate.return_value
+    dispatch = AsyncMock(side_effect=ExecutorClaimFenceError("AssistX claim-status check returned HTTP 401"))
+    record = Mock()
+    monkeypatch.setattr(main_module, "state", SimpleNamespace(policy_engine=policy, circuits=circuits, quota=quota, context=None))
+    monkeypatch.setattr(main_module, "_fleet_health_map", lambda: {})
+    monkeypatch.setattr(main_module, "_apply_power_tiers_to_policy", lambda: None)
+    monkeypatch.setattr(main_module, "_candidate_allowed", lambda *a: True)
+    monkeypatch.setattr(main_module, "enqueue_route_decision_event", Mock())
+    monkeypatch.setattr(main_module, "build_provider", Mock())
+    monkeypatch.setattr(main_module, "_gateway_route_context", Mock())
+    monkeypatch.setattr(main_module, "_dispatch", dispatch)
+    monkeypatch.setattr(main_module, "_dispatch_stream", dispatch)
+    monkeypatch.setattr(main_module, "_record_usage", record)
+    request = RouterRequest(request_id="fixture", route="chat_completions", stream=stream)
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(main_module._execute(request))
+    assert err.value.status_code == 503
+    assert err.value.detail == {"error": "executor_claim_verification_failed"}
+    dispatch.assert_awaited_once()
+    circuits.record_failure.assert_not_called()
+    circuits.record_success.assert_not_called()
+    quota.release.assert_called_once_with(provider, model, estimate)
+    policy.mark_inflight_end.assert_called_once()
+    record.assert_called_once()

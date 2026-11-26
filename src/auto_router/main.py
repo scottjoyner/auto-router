@@ -20,6 +20,7 @@ from auto_router import __version__
 from auto_router.agent_jobs import AgentJobManager, build_agent_job_request, record_as_dict
 from auto_router.logging_utils import install_logging_middleware, setup_logging
 from auto_router.circuit_breaker import CircuitBreakerManager
+from auto_router.claim_fence import ExecutorClaimFenceError
 from auto_router.config import (
     AgentWorkerRegistry,
     ContextSnapshot,
@@ -904,6 +905,29 @@ async def _execute(router_request: RouterRequest) -> JSONResponse | StreamingRes
                 payload = _normalize_response_payload(response, stage.purpose.value, plan.profile_name)
                 payload["auto_router"]["latency_ms"] = latency_ms
                 return JSONResponse(payload, status_code=response.status_code)
+            except ExecutorClaimFenceError as exc:
+                # Authorization failed before dispatch. Do not penalize a model
+                # or try another provider with the same rejected request.
+                state.policy_engine.mark_inflight_end(owner)
+                latency_ms = int((time.perf_counter() - started) * 1000)
+                await asyncio.to_thread(state.quota.release, candidate.provider, candidate.model, estimate)
+                await asyncio.to_thread(
+                    _record_usage,
+                    router_request,
+                    candidate.provider.name,
+                    candidate.model.provider_model,
+                    stage.purpose.value,
+                    estimate,
+                    None,
+                    latency_ms,
+                    error=exc,
+                    started_at_ms=started_at_ms,
+                    ended_at_ms=int(time.time() * 1000),
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail={"error": "executor_claim_verification_failed"},
+                ) from exc
             except ProviderError as exc:
                 state.policy_engine.mark_inflight_end(owner)
                 latency_ms = int((time.perf_counter() - started) * 1000)
