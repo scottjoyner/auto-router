@@ -35,7 +35,7 @@ from auto_router.ledger import RuntimeSample, UsageEvent, UsageLedger
 from auto_router.model_registry import ModelRegistryStore
 from auto_router.signal_registry import ContextSignalStore, provider_health_signals, signal_snapshot
 from auto_router.models import Priority, ProviderCandidate, ProviderHealth, ProviderResponse, RouterRequest
-from auto_router.policy import PolicyEngine
+from auto_router.policy import PolicyEngine, mobile_artifact_request, mobile_artifact_matches
 from auto_router.providers import AgentGatewayProviderAdapter, ProviderError, ProviderStreamResponse, build_provider
 from auto_router.gateway import build_agentgateway_status
 from auto_router.live_model_routes import merge_discovered_lmstudio_providers, refresh_provider_models
@@ -1069,6 +1069,8 @@ def _candidate_allowed(request: RouterRequest, candidate: ProviderCandidate, con
     if context_provider and context_provider.is_blocked:
         return False
     lane = _lane_for_provider(candidate.provider, context_provider)
+    if mobile_artifact_request(request):
+        return lane == "local" and mobile_artifact_matches(request, candidate.model)
     if request.local_only or request.priority == Priority.local_only or request.allow_cloud is False or _request_privacy_forces_local(request.metadata, request.model):
         return lane == "local"
     return True
