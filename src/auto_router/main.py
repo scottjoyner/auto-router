@@ -20,6 +20,7 @@ from auto_router import __version__
 from auto_router.agent_jobs import AgentJobManager, build_agent_job_request, record_as_dict
 from auto_router.logging_utils import install_logging_middleware, setup_logging
 from auto_router.circuit_breaker import CircuitBreakerManager
+from auto_router.claim_fence import ExecutorClaimFenceError, ExecutorClaimStatusUnavailable
 from auto_router.config import (
     AgentWorkerRegistry,
     ContextSnapshot,
@@ -395,7 +396,9 @@ async def health() -> dict[str, Any]:
     # A live telemetry trickle sits at 'warning' (draining, below the critical
     # threshold) during normal operation; only 'critical' backlog or dead-letters
     # should mark the whole system degraded. Open circuits still always degrade.
-    overall_ok = not open_circuits and outbox_pressure["level"] != "critical"
+    claim_failure_at = getattr(state, "claim_status_last_failure", None)
+    recent_claim_failure = claim_failure_at is not None and time.monotonic() - claim_failure_at < 60
+    overall_ok = not open_circuits and outbox_pressure["level"] != "critical" and not recent_claim_failure
     redis_detail = None
     quota_manager = getattr(state, "quota", None)
     if getattr(quota_manager, "redis_fallback", False):
@@ -440,6 +443,8 @@ async def health() -> dict[str, Any]:
         "running_local_nodes": state.context.running_local_node_names(),
         "agent_workers_configured": len(state.agents.agent_workers),
         "open_circuits": len(open_circuits),
+        "executor_claim_fence_rejections": getattr(state, "claim_fence_rejections", 0),
+        "executor_claim_status_recent_failure": recent_claim_failure,
         "time": int(time.time()),
         "gateway": gateway_status,
         "assistx_outbox_dispatch": build_outbox_dispatch_status(state),
@@ -904,6 +909,20 @@ async def _execute(router_request: RouterRequest) -> JSONResponse | StreamingRes
                 payload = _normalize_response_payload(response, stage.purpose.value, plan.profile_name)
                 payload["auto_router"]["latency_ms"] = latency_ms
                 return JSONResponse(payload, status_code=response.status_code)
+            except ExecutorClaimFenceError as exc:
+                # Authority failure precedes provider dispatch. Do not charge it
+                # to any model, fabricate an inference receipt, or try another
+                # provider using the same invalid/unverified claim.
+                state.policy_engine.mark_inflight_end(owner)
+                await asyncio.to_thread(state.quota.release, candidate.provider, candidate.model, estimate)
+                state.claim_fence_rejections = getattr(state, "claim_fence_rejections", 0) + 1
+                unavailable = isinstance(exc, ExecutorClaimStatusUnavailable)
+                if unavailable:
+                    state.claim_status_last_failure = time.monotonic()
+                logger.warning("Executor claim rejected before provider dispatch; authority unavailable=%s", unavailable)
+                raise HTTPException(status_code=503, detail={
+                    "error": "executor_claim_status_unavailable" if unavailable else "executor_claim_unavailable",
+                }) from None
             except ProviderError as exc:
                 state.policy_engine.mark_inflight_end(owner)
                 latency_ms = int((time.perf_counter() - started) * 1000)

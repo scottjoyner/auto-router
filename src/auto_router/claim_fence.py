@@ -12,6 +12,10 @@ class ExecutorClaimFenceError(RuntimeError):
     pass
 
 
+class ExecutorClaimStatusUnavailable(ExecutorClaimFenceError):
+    pass
+
+
 def _executor_metadata(request: Any) -> dict[str, Any] | None:
     metadata = request.metadata if isinstance(getattr(request, "metadata", None), dict) else {}
     service = metadata.get("assistx_service")
@@ -46,7 +50,7 @@ async def assert_executor_claim_current(request: Any, state: Any) -> None:
     base_url = os.getenv("AUTO_ROUTER_EXECUTOR_CLAIM_STATUS_URL", "").strip().rstrip("/")
     service_token = os.getenv("AUTO_ROUTER_ASSISTX_EXECUTOR_SERVICE_TOKEN", "").strip()
     if not base_url or not service_token:
-        raise ExecutorClaimFenceError("AssistX executor claim-status service is not configured")
+        raise ExecutorClaimStatusUnavailable("AssistX executor claim-status service is not configured")
     timeout = max(0.2, float(os.getenv("AUTO_ROUTER_EXECUTOR_CLAIM_TIMEOUT_SECONDS", "2")))
     url = f"{base_url}/api/executor/claims/{quote(task_id, safe='')}/status"
     try:
@@ -56,15 +60,15 @@ async def assert_executor_claim_current(request: Any, state: Any) -> None:
                 headers={"Authorization": f"Bearer {service_token}"},
             )
     except httpx.HTTPError as exc:
-        raise ExecutorClaimFenceError(f"AssistX claim-status check failed: {exc}") from exc
+        raise ExecutorClaimStatusUnavailable(f"AssistX claim-status check failed: {exc}") from exc
     if response.status_code != 200:
-        raise ExecutorClaimFenceError(
+        raise ExecutorClaimStatusUnavailable(
             f"AssistX claim-status check returned HTTP {response.status_code}"
         )
     try:
         payload = response.json()
     except ValueError as exc:
-        raise ExecutorClaimFenceError("AssistX claim-status response is not JSON") from exc
+        raise ExecutorClaimStatusUnavailable("AssistX claim-status response is not JSON") from exc
     if not isinstance(payload, dict) or payload.get("active") is not True:
         raise ExecutorClaimFenceError(
             str(payload.get("reason") if isinstance(payload, dict) else "claim is not active")
