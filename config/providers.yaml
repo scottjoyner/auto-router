@@ -13,7 +13,7 @@ providers:
     quota_class: local
     models:
       - alias: local/ornith-1.5-35b
-        provider_model: destroyer-ornith-apex-mtp
+        provider_model: ornith-1.5-35b-a3b-apex-mtp
         capabilities: [chat, streaming, code, json, local_only, hermes_worker]
         context_window: 32768
       - alias: local/nomic-embed-text-v1.5
