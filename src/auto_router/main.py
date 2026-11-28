@@ -12,6 +12,7 @@ import httpx
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from auto_router.owned_stream_response import OwnedStreamingResponse, close_response_body
 from fastapi.templating import Jinja2Templates
 
 logger = logging.getLogger(__name__)
@@ -33,8 +34,9 @@ from auto_router.config import (
 )
 from auto_router.ledger import RuntimeSample, UsageEvent, UsageLedger
 from auto_router.model_registry import ModelRegistryStore
+from auto_router.provider_circuit_diagnostics import annotate_health_with_open_model_circuits
 from auto_router.signal_registry import ContextSignalStore, provider_health_signals, signal_snapshot
-from auto_router.models import Priority, ProviderCandidate, ProviderHealth, ProviderResponse, RouterRequest
+from auto_router.models import ExecutionPlan, Priority, ProviderCandidate, ProviderHealth, ProviderResponse, RouterRequest
 from auto_router.policy import PolicyEngine
 from auto_router.providers import AgentGatewayProviderAdapter, ProviderError, ProviderStreamResponse, build_provider
 from auto_router.gateway import build_agentgateway_status
@@ -109,6 +111,10 @@ async def load_state() -> None:
     state.circuits = CircuitBreakerManager()
     state.agent_jobs = AgentJobManager(
         state.agents.agent_workers,
+        # Job artifacts must share the durable /data Router volume rather than
+        # the container's disposable /app/data writable layer. In isolated CI,
+        # the temporary SQLite directory is a private per-container tmpfs.
+        base_dir=settings.agent_jobs_path,
         outcome_recorder=state.memory_client.record_agent_job_outcome,
     )
     state.outbox_dispatch_lock = asyncio.Lock()
@@ -372,8 +378,14 @@ install_logging_middleware(app)
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 static_dir = Path(__file__).resolve().parent / "static"
-static_dir.mkdir(exist_ok=True)
-(static_dir / "vendor").mkdir(exist_ok=True)
+# The runtime serves immutable, vendored JavaScript baked into the wheel.
+# Never create directories inside site-packages: the production container
+# should be able to start with a read-only root and a non-root UID.
+# A partial/incorrect image must fail at import rather than silently mount
+# an empty static directory or download a CDN fallback.
+for required_asset in ("vendor/htmx.min.js", "vendor/tailwind.min.js"):
+    if not (static_dir / required_asset).is_file():
+        raise RuntimeError("packaged offline Router static asset missing")
 app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
 
@@ -508,8 +520,8 @@ async def dashboard_summary(request: Request) -> Any:
             "circuits": state.circuits.snapshot(),
             "gateway": await build_agentgateway_status(),
             "ui_page_sections": get_ui_page_sections(),
-            "assistx_tasks_url": settings.assistx_tasks_url,
-            "assistx_event_sink_url": settings.assistx_event_sink_url,
+            "assistx_tasks_url": None,
+            "assistx_event_sink_url": None,
             "assistx_tasks_configured": bool(settings.assistx_tasks_url),
             "assistx_event_sink_configured": bool(settings.assistx_event_sink_url),
             "outbox_summary": outbox_summary,
@@ -529,17 +541,17 @@ async def admin_quota(_: None = Depends(require_admin)) -> dict[str, Any]:
 
 
 @app.get("/admin/providers/health")
-async def admin_provider_health() -> dict[str, Any]:
+async def admin_provider_health(_: None = Depends(require_admin)) -> dict[str, Any]:
     return {"providers": await _provider_health_reports()}
 
 
 @app.get("/admin/context")
-async def admin_context() -> dict[str, Any]:
+async def admin_context(_: None = Depends(require_admin)) -> dict[str, Any]:
     return state.context.model_dump()
 
 
 @app.get("/admin/context/graph")
-async def admin_context_graph() -> dict[str, Any]:
+async def admin_context_graph(_: None = Depends(require_admin)) -> dict[str, Any]:
     return {
         "revision": state.context.revision,
         "source": state.context.source,
@@ -549,19 +561,19 @@ async def admin_context_graph() -> dict[str, Any]:
 
 
 @app.get("/admin/providers")
-async def admin_providers() -> dict[str, Any]:
+async def admin_providers(_: None = Depends(require_admin)) -> dict[str, Any]:
     return {"providers": [provider.model_dump() for provider in state.providers.providers]}
 
 
 @app.get("/admin/placement")
-async def admin_placement() -> dict[str, Any]:
+async def admin_placement(_: None = Depends(require_admin)) -> dict[str, Any]:
     from auto_router.model_placement import compute_plan
 
     return compute_plan(state)
 
 
 @app.post("/admin/load")
-async def admin_load(apply: bool | None = None) -> dict[str, Any]:
+async def admin_load(apply: bool | None = None, _: None = Depends(require_admin)) -> dict[str, Any]:
     from auto_router.model_placement import AUTOLOAD_ENABLED, reconcile_once
 
     do_apply = apply if apply is not None else AUTOLOAD_ENABLED
@@ -569,36 +581,36 @@ async def admin_load(apply: bool | None = None) -> dict[str, Any]:
 
 
 @app.get("/admin/agent-workers")
-async def admin_agent_workers() -> dict[str, Any]:
+async def admin_agent_workers(_: None = Depends(require_admin)) -> dict[str, Any]:
     return {"agent_workers": [worker.model_dump() for worker in state.agents.agent_workers]}
 
 
 @app.get("/admin/usage")
-async def admin_usage(limit: int = 50) -> dict[str, Any]:
+async def admin_usage(limit: int = 50, _: None = Depends(require_admin)) -> dict[str, Any]:
     return {"summary": state.ledger.summary(), "recent": state.ledger.recent_events(limit=limit)}
 
 
 @app.get("/admin/circuits")
-async def admin_circuits() -> dict[str, Any]:
+async def admin_circuits(_: None = Depends(require_admin)) -> dict[str, Any]:
     return {"circuits": state.circuits.snapshot()}
 
 
 @app.post("/admin/circuits/reset")
-async def admin_circuits_reset() -> dict[str, Any]:
+async def admin_circuits_reset(_: None = Depends(require_admin)) -> dict[str, Any]:
     """Clear all circuit breakers (recover from tripped providers immediately)."""
     cleared = state.circuits.reset()
     return {"cleared": cleared}
 
 
 @app.post("/admin/circuits/reset/{owner:path}")
-async def admin_circuits_reset_owner(owner: str) -> dict[str, Any]:
+async def admin_circuits_reset_owner(owner: str, _: None = Depends(require_admin)) -> dict[str, Any]:
     """Clear a single circuit breaker by owner (provider/model)."""
     cleared = state.circuits.reset(owner)
     return {"owner": owner, "cleared": cleared}
 
 
 @app.get("/admin/agent-jobs")
-async def admin_agent_jobs() -> dict[str, Any]:
+async def admin_agent_jobs(_: None = Depends(require_admin)) -> dict[str, Any]:
     return {"jobs": [record_as_dict(record) for record in state.agent_jobs.list_records()]}
 
 
@@ -750,7 +762,43 @@ async def _execute(router_request: RouterRequest) -> JSONResponse | StreamingRes
     # Overlay fleet power tiers (DAILY/CONSERVE/SURVIVE) so battery-state nodes
     # are demoted/parked on top of probe evidence.
     _apply_power_tiers_to_policy()
-    plan = state.policy_engine.plan(router_request)
+    policy_engine = state.policy_engine
+    plan = policy_engine.plan(router_request)
+    reserved_stages = [
+        index for index, stage in enumerate(plan.stages) if stage.candidates
+    ]
+    released_stages: set[int] = set()
+
+    def release_stage_reservation(index: int) -> None:
+        if index in released_stages:
+            return
+        stage = plan.stages[index]
+        if stage.candidates:
+            policy_engine.mark_planned_end(
+                f"{stage.candidates[0].provider.name}/{stage.candidates[0].model.alias}"
+            )
+        released_stages.add(index)
+
+    try:
+        return await _execute_plan(
+            router_request,
+            plan,
+            policy_engine,
+            release_stage_reservation,
+        )
+    finally:
+        # A request can finish on its first stage; release every reservation the
+        # planner made for the remaining stages so they don't leak fleet capacity.
+        for index in reserved_stages:
+            release_stage_reservation(index)
+
+
+async def _execute_plan(
+    router_request: RouterRequest,
+    plan: ExecutionPlan,
+    policy_engine: PolicyEngine,
+    release_stage_reservation: Any,
+) -> JSONResponse | StreamingResponse:
     settings = get_settings()
     # Hard bounds so a fleet full of dead/hung nodes can never make a single
     # request hang for (attempt_timeout * candidate_count). We stop trying once
@@ -759,16 +807,14 @@ async def _execute(router_request: RouterRequest) -> JSONResponse | StreamingRes
     attempts = 0
     timed_out = False
     errors: list[str] = []
-    for stage in plan.stages:
+    for stage_index, stage in enumerate(plan.stages):
         if not stage.candidates and stage.optional:
             continue
         stage_rejections: list[str] = []
         # Release the plan-time reservation for this stage's top candidate now that
         # we're committing to executing it (in-flight tracking takes over from here).
-        if stage.candidates:
-            state.policy_engine.mark_planned_end(
-                f"{stage.candidates[0].provider.name}/{stage.candidates[0].model.alias}"
-            )
+        # The outer _execute finally releases any stages we never reach.
+        release_stage_reservation(stage_index)
         for candidate in stage.candidates:
             if time.monotonic() > deadline or attempts >= settings.max_candidate_attempts:
                 timed_out = True
@@ -800,7 +846,7 @@ async def _execute(router_request: RouterRequest) -> JSONResponse | StreamingRes
                 candidates=stage.candidates,
                 rejections=stage_rejections,
             )
-            state.policy_engine.mark_inflight_start(owner)
+            policy_engine.mark_inflight_start(owner)
             provider = build_provider(
                 candidate.provider,
                 timeout_seconds=get_settings().attempt_timeout_seconds,
@@ -809,59 +855,67 @@ async def _execute(router_request: RouterRequest) -> JSONResponse | StreamingRes
             started_at_ms = int(time.time() * 1000)
             started = time.perf_counter()
             try:
+                # CancelledError derives from BaseException, so the ProviderError
+                # and generic Exception handlers below cannot release this
+                # reservation. A disconnected client or shutdown must not leak
+                # in-flight capacity or quota.
                 if router_request.stream and router_request.route in {"chat_completions", "responses", "completions"}:
                     gateway_context = _gateway_route_context(plan.profile_name, stage.purpose.value, router_request)
                     stream_response = await asyncio.wait_for(
                         _dispatch_stream(provider, candidate, router_request, route_plan=gateway_context),
                         timeout=settings.attempt_timeout_seconds,
                     )
-                    state.policy_engine.mark_inflight_end(owner)
-                    latency_ms = int((time.perf_counter() - started) * 1000)
-                    ended_at_ms = int(time.time() * 1000)
-                    state.policy_engine.mark_latency(owner, latency_ms)
-                    state.circuits.record_success(owner)
-                    gateway_metadata = None
-                    if stream_response.provider.startswith("agentgateway"):
-                        gateway_metadata = {
-                            "provider": stream_response.provider,
-                            "profile": gateway_context.profile,
-                            "stage": gateway_context.stage,
-                            "privacy": gateway_context.privacy,
-                            "quota_mode": gateway_context.quota_mode,
-                            "latency_ms": latency_ms,
-                        }
-                    await asyncio.to_thread(
-                        _record_usage,
-                        router_request,
-                        stream_response.provider,
-                        stream_response.model,
-                        stage.purpose.value,
-                        estimate,
-                        stream_response.status_code,
-                        latency_ms,
-                        gateway_metadata=gateway_metadata,
-                        started_at_ms=started_at_ms,
-                        ended_at_ms=ended_at_ms,
-                    )
-                    return StreamingResponse(
-                        stream_response.body,
-                        status_code=stream_response.status_code,
-                        media_type=stream_response.headers.get("content-type", "text/event-stream"),
-                        headers={
-                            "x-auto-router-provider": stream_response.provider,
-                            "x-auto-router-model": stream_response.model,
-                            "x-auto-router-stage": stage.purpose.value,
-                            "x-auto-router-profile": plan.profile_name,
-                        },
-                    )
+                    try:
+                        policy_engine.mark_inflight_end(owner)
+                        latency_ms = int((time.perf_counter() - started) * 1000)
+                        ended_at_ms = int(time.time() * 1000)
+                        policy_engine.mark_latency(owner, latency_ms)
+                        state.circuits.record_success(owner)
+                        gateway_metadata = None
+                        if stream_response.provider.startswith("agentgateway"):
+                            gateway_metadata = {
+                                "provider": stream_response.provider,
+                                "profile": gateway_context.profile,
+                                "stage": gateway_context.stage,
+                                "privacy": gateway_context.privacy,
+                                "quota_mode": gateway_context.quota_mode,
+                                "latency_ms": latency_ms,
+                            }
+                        await asyncio.to_thread(
+                            _record_usage,
+                            router_request,
+                            stream_response.provider,
+                            stream_response.model,
+                            stage.purpose.value,
+                            estimate,
+                            stream_response.status_code,
+                            latency_ms,
+                            gateway_metadata=gateway_metadata,
+                            started_at_ms=started_at_ms,
+                            ended_at_ms=ended_at_ms,
+                        )
+                        return OwnedStreamingResponse(
+                            stream_response.body,
+                            status_code=stream_response.status_code,
+                            media_type=stream_response.headers.get("content-type", "text/event-stream"),
+                            headers={
+                                "x-auto-router-provider": stream_response.provider,
+                                "x-auto-router-model": stream_response.model,
+                                "x-auto-router-stage": stage.purpose.value,
+                                "x-auto-router-profile": plan.profile_name,
+                            },
+                        )
+                    except BaseException:
+                        await close_response_body(stream_response.body)
+                        raise
                 gateway_context = _gateway_route_context(plan.profile_name, stage.purpose.value, router_request)
                 response = await asyncio.wait_for(
                     _dispatch(provider, candidate, router_request, route_plan=gateway_context),
                     timeout=settings.attempt_timeout_seconds,
                 )
-                state.policy_engine.mark_inflight_end(owner)
+                policy_engine.mark_inflight_end(owner)
                 latency_ms = int((time.perf_counter() - started) * 1000)
-                state.policy_engine.mark_latency(owner, latency_ms)
+                policy_engine.mark_latency(owner, latency_ms)
                 state.circuits.record_success(owner)
                 gateway_metadata = response.data.get("_gateway_metadata") if isinstance(response.data, dict) else None
                 ended_at_ms = int(time.time() * 1000)
@@ -882,11 +936,21 @@ async def _execute(router_request: RouterRequest) -> JSONResponse | StreamingRes
                 payload = _normalize_response_payload(response, stage.purpose.value, plan.profile_name)
                 payload["auto_router"]["latency_ms"] = latency_ms
                 return JSONResponse(payload, status_code=response.status_code)
+            except asyncio.CancelledError:
+                policy_engine.mark_inflight_end(owner)
+                await asyncio.to_thread(
+                    state.quota.release, candidate.provider, candidate.model, estimate
+                )
+                raise
             except ProviderError as exc:
-                state.policy_engine.mark_inflight_end(owner)
+                policy_engine.mark_inflight_end(owner)
                 latency_ms = int((time.perf_counter() - started) * 1000)
                 await asyncio.to_thread(state.quota.release, candidate.provider, candidate.model, estimate)
-                state.circuits.record_failure(owner, str(exc), retry_after=_retry_after_seconds(exc))
+                # A 429 (queue full / rate limited) is back-pressure from a live
+                # runtime, not an outage. Do not count it as a circuit failure,
+                # otherwise a busy auxiliary provider gets taken out of rotation.
+                if exc.status_code != 429:
+                    state.circuits.record_failure(owner, str(exc), retry_after=_retry_after_seconds(exc))
                 ended_at_ms = int(time.time() * 1000)
                 await asyncio.to_thread(
                     _record_usage,
@@ -904,7 +968,7 @@ async def _execute(router_request: RouterRequest) -> JSONResponse | StreamingRes
                 stage_rejections.append(str(exc))
                 errors.append(str(exc))
             except Exception as exc:
-                state.policy_engine.mark_inflight_end(owner)
+                policy_engine.mark_inflight_end(owner)
                 latency_ms = int((time.perf_counter() - started) * 1000)
                 await asyncio.to_thread(state.quota.release, candidate.provider, candidate.model, estimate)
                 state.circuits.record_failure(owner, str(exc))
@@ -1265,10 +1329,9 @@ async def _provider_health_reports() -> list[dict[str, Any]]:
             report = health_result.model_dump()
         else:
             report = {"provider": provider.name, "ok": False, "detail": str(health_result), "metadata": {}}
-        provider_open = [owner for owner in open_owners if owner.startswith(f"{provider.name}/")]
-        if provider_open:
-            report["ok"] = False
-            report["detail"] = f"Circuit open: {', '.join(provider_open[:3])}"
+        report = annotate_health_with_open_model_circuits(
+            report, provider.name, open_owners
+        )
         node_state = _power_state_by_node().get(str(getattr(provider, "node_id", "") or "").lower())
         if node_state:
             _power_tier_apply(report, node_state["profile"], node_state["model_class"])

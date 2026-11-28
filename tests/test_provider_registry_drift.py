@@ -15,7 +15,9 @@ Two properties, deliberately separated:
 1. **A live probe** (`test_registry_matches_live_hosts`) compares the registry
    against real `/v1/models` responses. Skipped when hosts are unreachable, and
    skipped rather than failed on a fleet-wide outage, because a powered-off node
-   is not evidence that a model does not exist.
+   is not evidence that a model does not exist. It also skips by default: the
+   probe asserts this host's fleet inventory, so conftest gates it behind
+   `AUTO_ROUTER_RUN_LIVE_TESTS=1`. Opted in with live data, drift still fails.
 
 2. **A recorded snapshot** (`test_registry_matches_recorded_snapshot`) compares
    against `config/provider_registry_snapshot.json`, captured from reachable
@@ -32,11 +34,15 @@ carries model ids that must still be present in the registry.
 
 from __future__ import annotations
 
+import argparse
+import datetime
 import importlib.util
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "config" / "providers.yaml"
@@ -69,6 +75,42 @@ def _load_drift_module():
 
 drift = _load_drift_module()
 
+# The waiver deadline check used to freeze "today" at 2026-10-04 inside the
+# test itself, so an overdue review_by never failed no matter when the gate
+# ran. Keep that date as the default so CI stays reproducible, but make the
+# clock injectable with --as-of: an operator (or an audit) can now evaluate
+# waivers at the real date and see overdue deadlines fail.
+DEFAULT_AS_OF = datetime.date(2026, 10, 4)
+AS_OF = DEFAULT_AS_OF
+
+
+def as_of() -> datetime.date:
+    """The date at which waiver deadlines are judged.
+
+    The direct-script path assigns ``AS_OF`` in ``__main__``. Under pytest that
+    block never runs, so read the same clock from AUTO_ROUTER_WAIVER_AS_OF (set
+    by ``tests/conftest.py`` from ``--as-of``). Without the env override the
+    frozen CI date is kept, so CI does not start failing on waivers that have
+    not yet been deliberately re-reviewed.
+    """
+    override = os.environ.get("AUTO_ROUTER_WAIVER_AS_OF", "").strip()
+    if override:
+        return datetime.date.fromisoformat(override)
+    return AS_OF
+
+
+def _parse_args(argv: list[str] | None = None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--as-of",
+        type=datetime.date.fromisoformat,
+        default=DEFAULT_AS_OF,
+        metavar="YYYY-MM-DD",
+        help="date used to judge waiver review_by deadlines "
+        f"(default: {DEFAULT_AS_OF.isoformat()}, the frozen CI clock)",
+    )
+    return parser.parse_known_args(argv)
+
 
 def _load_snapshot() -> dict:
     if not SNAPSHOT.is_file():
@@ -98,6 +140,38 @@ def _accepted_entry(provider: str, model: str) -> dict:
         if entry.get("provider") == provider and entry.get("model") == model:
             return entry
     return {}
+
+
+def live_probe_verdict(
+    missing: list[str], unreachable: list[str], answered: int
+) -> tuple[str, str]:
+    """Decide the live gate's outcome from probe observations.
+
+    ``answered`` counts providers that returned a non-empty ``/v1/models``
+    list. It is the proof that a usable live-model endpoint is available: a
+    refused socket and a proxy answering ``{"data": []}`` both leave it at
+    zero, and neither says anything about whether a declared model is wrong.
+    Skip then; once a real catalogue exists, a MISSING is drift and must fail.
+    Do not use the count of confirmed models as this signal - a host serving
+    only wrong ids would then skip instead of reporting the drift.
+
+    Returns ``(verdict, detail)`` with verdict ``"skip"``, ``"fail"`` or
+    ``"pass"``, so the decision can be tested without touching the fleet.
+    """
+    if answered == 0:
+        tried = ", ".join(unreachable) or "no host returned a model list"
+        return (
+            "skip",
+            f"no live /v1/models data available (tried: {tried}); "
+            "an unreachable or empty fleet is not evidence of registry drift",
+        )
+    if missing:
+        return (
+            "fail",
+            "registry advertises models the fleet does not serve:\n  "
+            + "\n  ".join(missing),
+        )
+    return "pass", ""
 
 
 class ProviderRegistryDriftTests(unittest.TestCase):
@@ -160,22 +234,26 @@ class ProviderRegistryDriftTests(unittest.TestCase):
     def test_registry_matches_live_hosts(self):
         """Direct comparison against the fleet. Skipped, never failed, when down.
 
-        A MISSING is real drift and fails. An UNREACHABLE host tells us nothing
-        about whether the model exists, so it skips: failing here would make a
-        powered-off node indistinguishable from a config bug and invite deleting
-        live registry entries.
+        A MISSING is real drift and fails once a live endpoint answered. An
+        UNREACHABLE host tells us nothing about whether the model exists, so a
+        fleet with no usable model data skips: failing would make a powered-off
+        node indistinguishable from a config bug and invite deleting live
+        registry entries. conftest skips this host-specific probe by default;
+        with AUTO_ROUTER_RUN_LIVE_TESTS=1 on the provisioned host, drift fails.
         """
         registry = drift.load_providers(REGISTRY)
         accepted = _accepted_keys()
         missing: list[str] = []
         unreachable: list[str] = []
-        ok = 0
+        answered = 0
 
         for provider in registry:
             served = drift.fetch_served_models_with_fallback(provider)
             if served is None:
                 unreachable.append(provider.name)
                 continue
+            if served:
+                answered += 1
             # Probe twice. LM Studio evicts and loads models on its own: during
             # this work x1-370 served four models, then one, then four again
             # within the hour, with no operator action. A single probe therefore
@@ -189,33 +267,20 @@ class ProviderRegistryDriftTests(unittest.TestCase):
             else:
                 churned = False
             for model in provider.models:
-                if model in served:
-                    ok += 1
-                elif (provider.name, model) not in accepted:
+                if model not in served and (provider.name, model) not in accepted:
                     kind = " (churning)" if churned else ""
                     missing.append(f"{provider.name}: {model}{kind}")
 
-        if unreachable and ok == 0:
-            self.skipTest(
-                f"no provider answered /v1/models (tried: {', '.join(unreachable)}); "
-                "this looks like a fleet outage, not registry drift"
-            )
-
-        self.assertFalse(
-            missing,
-            "registry advertises models the fleet does not serve:\n  "
-            + "\n  ".join(missing),
-        )
+        verdict, detail = live_probe_verdict(missing, unreachable, answered)
+        if verdict == "skip":
+            self.skipTest(detail)
+        if verdict == "fail":
+            self.fail(detail)
         if unreachable:
             print(f"note: {len(unreachable)} provider(s) unreachable, not asserted about: {unreachable}")
 
-    def test_accepted_drift_entries_are_justified_and_dated(self):
-        """A waiver must say why, who owns it, and when to revisit it.
-
-        Without this the waiver file becomes a place to silence findings: an
-        entry with an empty reason, no owner, or no review date is not a
-        decision, it is a suppression.
-        """
+    def _assert_waivers_current(self):
+        """Check waiver shape and deadlines against the injected clock."""
         if not ACCEPTED.is_file():
             self.skipTest("no accepted-drift file; every drift must be fixed instead")
 
@@ -225,9 +290,7 @@ class ProviderRegistryDriftTests(unittest.TestCase):
         entries = document.get("entries", []) or []
         self.assertTrue(entries, "accepted-drift file exists but lists nothing")
 
-        import datetime as _dt
-
-        today = _dt.date(2026, 10, 4)
+        today = as_of()
         for entry in entries:
             with self.subTest(provider=entry.get("provider"), model=entry.get("model")):
                 self.assertTrue(str(entry.get("reason", "")).strip(), "a waiver needs a reason")
@@ -239,15 +302,102 @@ class ProviderRegistryDriftTests(unittest.TestCase):
                         "churn: true claims the host loads and unloads this model, "
                         "so the reason must say so",
                     )
-                review_by = str(entry.get("review_by", "")).strip()
-                self.assertTrue(review_by, "a waiver needs a review_by date")
-                parsed = _dt.date.fromisoformat(review_by)
-                self.assertGreaterEqual(
-                    parsed,
-                    today,
-                    f"review_by {review_by} is in the past - this waiver is overdue, "
-                    "fix the registry or re-review it deliberately",
-                )
+        # Deadlines are checked outside subTest so a failure is a plain
+        # AssertionError that callers (including the injection test) can catch.
+        for entry in entries:
+            review_by = str(entry.get("review_by", "")).strip()
+            self.assertTrue(review_by, "a waiver needs a review_by date")
+            parsed = datetime.date.fromisoformat(review_by)
+            self.assertGreaterEqual(
+                parsed,
+                today,
+                f"review_by {review_by} is in the past - this waiver is overdue, "
+                "fix the registry or re-review it deliberately",
+            )
+
+    def test_accepted_drift_entries_are_justified_and_dated(self):
+        """A waiver must say why, who owns it, and when to revisit it.
+
+        Without this the waiver file becomes a place to silence findings: an
+        entry with an empty reason, no owner, or no review date is not a
+        decision, it is a suppression.
+        """
+        self._assert_waivers_current()
+
+    def test_as_of_honors_review_by_deadlines(self):
+        """A waiver is current until review_by, and overdue the day after."""
+        import yaml
+
+        document = yaml.safe_load(ACCEPTED.read_text(encoding="utf-8")) or {}
+        deadlines = [
+            datetime.date.fromisoformat(str(entry["review_by"]))
+            for entry in document.get("entries", []) or []
+            if isinstance(entry, dict) and entry.get("review_by")
+        ]
+        self.assertTrue(deadlines, "no review_by dates to check")
+        deadline = min(deadlines)
+        day = datetime.timedelta(days=1)
+        # as_of() prefers AUTO_ROUTER_WAIVER_AS_OF over the module clock. An
+        # ambient --as-of (mapped into that env var by conftest) would shadow the
+        # AS_OF patches below and make this unit test depend on how pytest was
+        # invoked. Isolate it, mirroring test_as_of_env_override_is_reachable.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AUTO_ROUTER_WAIVER_AS_OF", None)
+            with mock.patch(__name__ + ".AS_OF", deadline - day):
+                self._assert_waivers_current()
+            with mock.patch(__name__ + ".AS_OF", deadline):  # inclusive due date
+                self._assert_waivers_current()
+            with mock.patch(__name__ + ".AS_OF", deadline + day):
+                with self.assertRaises(AssertionError):
+                    self._assert_waivers_current()
+
+    def test_as_of_cli_is_injectable(self):
+        """--as-of drives the clock; omitting it keeps the frozen CI date."""
+        args, remaining = _parse_args(["--as-of", "2026-12-01"])
+        self.assertEqual(args.as_of, datetime.date(2026, 12, 1))
+        self.assertEqual(remaining, [])
+        self.assertEqual(_parse_args([])[0].as_of, DEFAULT_AS_OF)
+
+    def test_as_of_env_override_is_reachable_without_main_block(self):
+        """The pytest path can set the clock without __main__ running."""
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AUTO_ROUTER_WAIVER_AS_OF", None)
+            self.assertEqual(as_of(), DEFAULT_AS_OF)
+            os.environ["AUTO_ROUTER_WAIVER_AS_OF"] = "2026-12-01"
+            self.assertEqual(as_of(), datetime.date(2026, 12, 1))
+
+    def test_conftest_maps_as_of_option_to_env(self):
+        """pytest's --as-of must reach as_of() through the env var.
+
+        Under pytest the script's __main__ block never runs, so conftest's
+        pytest_configure is the only bridge from the CLI flag to the clock.
+        Pin that mapping here; the receiving side alone does not prove it.
+        """
+        spec = importlib.util.spec_from_file_location(
+            "_router_nits_conftest_probe", ROOT / "tests" / "conftest.py"
+        )
+        assert spec is not None and spec.loader is not None
+        conftest = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(conftest)
+
+        class StubConfig:
+            def __init__(self, value):
+                self.value = value
+                self.marker_lines = []
+
+            def getoption(self, name):
+                assert name == "--as-of"
+                return self.value
+
+            def addinivalue_line(self, name, line):
+                self.marker_lines.append((name, line))
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AUTO_ROUTER_WAIVER_AS_OF", None)
+            conftest.pytest_configure(StubConfig(None))
+            self.assertNotIn("AUTO_ROUTER_WAIVER_AS_OF", os.environ)
+            conftest.pytest_configure(StubConfig("2026-12-01"))
+            self.assertEqual(os.environ["AUTO_ROUTER_WAIVER_AS_OF"], "2026-12-01")
 
     def test_accepted_drift_does_not_hide_unknown_drift(self):
         """Every waiver must correspond to real drift, or it rots into fiction.
@@ -336,6 +486,48 @@ class ProviderRegistryDriftTests(unittest.TestCase):
         self.assertIsNotNone([])
         self.assertNotEqual(result, [])
 
+    def test_live_probe_verdict_skips_without_usable_live_data(self):
+        """No live model list means skip, whether hosts refused or answered empty."""
+        verdict, detail = live_probe_verdict(["xwing: renamed-model"], ["xwing"], 0)
+        self.assertEqual(verdict, "skip")
+        self.assertIn("no live /v1/models data", detail)
+        self.assertIn("xwing", detail)
+
+        # A proxy answering {"data": []} is not a live model catalogue either.
+        # Without this, an empty catalogue turns into a MISSING finding.
+        verdict, _ = live_probe_verdict(["xwing: renamed-model"], [], 0)
+        self.assertEqual(verdict, "skip")
+
+    def test_live_probe_verdict_fails_on_drift_with_live_data(self):
+        """Once a catalogue exists, MISSING is real drift and must fail."""
+        verdict, detail = live_probe_verdict(["xwing: renamed-model"], [], 2)
+        self.assertEqual(verdict, "fail")
+        self.assertIn("xwing: renamed-model", detail)
+
+        # A host serving only wrong ids still answered with live data. Counting
+        # confirmed models as the gate's signal would skip exactly this drift.
+        verdict, _ = live_probe_verdict(["xwing: renamed-model"], [], 1)
+        self.assertEqual(verdict, "fail")
+
+    def test_live_probe_verdict_does_not_hide_drift_next_to_an_outage(self):
+        """A partially down fleet still fails on models a live host does not serve."""
+        verdict, _ = live_probe_verdict([], ["dead-node"], 3)
+        self.assertEqual(verdict, "pass")
+        verdict, _ = live_probe_verdict(["live-node: wrong"], ["dead-node"], 3)
+        self.assertEqual(verdict, "fail")
+
+    def test_live_probe_is_gated_as_host_specific(self):
+        """conftest must skip the probe by default; opt-in restores the gate."""
+        spec = importlib.util.spec_from_file_location(
+            "_drift_conftest_probe", ROOT / "tests" / "conftest.py"
+        )
+        assert spec is not None and spec.loader is not None
+        conftest = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(conftest)
+        self.assertIn("test_registry_matches_live_hosts", conftest.LIVE_TREE_TESTS)
+
 
 if __name__ == "__main__":
-    unittest.main()
+    args, remaining = _parse_args()
+    AS_OF = args.as_of
+    unittest.main(argv=[sys.argv[0], *remaining])

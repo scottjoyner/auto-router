@@ -35,14 +35,90 @@ def test_macbook_air_provider_registry_includes_live_tailnet_models() -> None:
     provider = next(provider for provider in registry.providers if provider.name == "lmstudio-scotts-macbook-air")
 
     assert provider.node_id == "scotts-macbook-air"
+    assert provider.enabled is True
     assert provider.base_url.endswith("scotts-macbook-air.tailcb8954.ts.net:1234/v1")
     model_ids = {model.provider_model for model in provider.models}
     # macbook-air is Apple Silicon, so it serves the MLX build of the 0.8B.
     # e473e48 switched this entry from the llama.cpp build to qwen3.5-0.8b-mlx
     # (its runtime_instance_id still reads ...qwen3.5-0.8b-mlx) and this assertion
-    # was never updated to match.
+    # was never updated to match. The Opus-distilled build moved to the
+    # OptiPlex/Deathstar hosts in the same fleet refresh.
     assert "qwen3.5-0.8b-mlx" in model_ids
     assert "refinedtoolcallv5-3b" in model_ids
+
+
+def test_xwing_npu_provider_is_low_priority_short_task_tier() -> None:
+    from auto_router.offline_guard import validate_offline_provider_config
+
+    config_path = Path(__file__).resolve().parents[1] / "config" / "providers.yaml"
+
+    assert validate_offline_provider_config(config_path, env={}) == []
+
+    registry = load_provider_registry(config_path)
+    provider = next(
+        provider for provider in registry.providers if provider.name == "npu-xwing-qwen-0.5b"
+    )
+
+    assert provider.type == "openai_compatible"
+    assert provider.node_id == "xwing"
+    assert provider.enabled is True
+    # The NPU binds on the Docker host, not inside the router container.
+    assert provider.base_url == "http://host.docker.internal:1236/v1"
+    assert provider.access_urls == ["http://host.docker.internal:1236/v1"]
+    assert provider.runtime_version == "ryzenai-1.4.0"
+    assert str(provider.quota_class) == "local"
+    assert provider.priority >= 200  # cheap tier: never a default reasoning pick
+    assert provider.parallel_slots == 1
+    assert provider.queue_limit == 0
+    assert [model.provider_model for model in provider.models] == ["xwing-npu-qwen2.5-0.5b"]
+
+    model = provider.models[0]
+    # Identity fields are required by signed runtime projection validation.
+    assert model.model_instance_id == "xwing-npu-qwen2.5-0.5b-int4"
+    assert model.artifact_fingerprint == "sha256:xwing-npu-qwen2.5-0.5b-int4"
+    assert model.quantization == "int4"
+    for capability in (
+        "chat",
+        "low_latency",
+        "quick_iteration",
+        "classification",
+        "memory_constrained",
+    ):
+        assert capability in model.capabilities
+    for capability in ("reasoning", "large_context", "code", "hermes_worker"):
+        assert capability not in model.capabilities
+    assert "auxiliary_llm" in model.routing_roles
+    assert "full_agent" not in model.routing_roles
+
+
+def test_xwing_npu_base_url_can_be_overridden(monkeypatch) -> None:
+    config_path = Path(__file__).resolve().parents[1] / "config" / "providers.yaml"
+    monkeypatch.setenv("XWING_NPU_BASE_URL", "http://xwing.tailcb8954.ts.net:1236/v1")
+
+    registry = load_provider_registry(config_path)
+    provider = next(
+        provider for provider in registry.providers if provider.name == "npu-xwing-qwen-0.5b"
+    )
+
+    assert provider.base_url == "http://xwing.tailcb8954.ts.net:1236/v1"
+    assert provider.access_urls == ["http://xwing.tailcb8954.ts.net:1236/v1"]
+
+
+def test_xwing_npu_is_excluded_from_reasoning_stage() -> None:
+    from auto_router.models import PolicyStage, RouterRequest, StagePurpose
+    from auto_router.policy import PolicyEngine
+
+    config_root = Path(__file__).resolve().parents[1] / "config"
+    providers = load_provider_registry(config_root / "providers.yaml")
+    policies = load_policy_registry(config_root / "policies.yaml")
+    engine = PolicyEngine(providers, policies, default_profile="interactive_balanced")
+
+    stage = engine._build_stage(
+        PolicyStage(purpose=StagePurpose.refine, required_capabilities={"chat", "reasoning"}),
+        RouterRequest(request_id="reasoning-1", route="chat_completions"),
+    )
+
+    assert all(candidate.provider.name != "npu-xwing-qwen-0.5b" for candidate in stage.candidates)
 
 
 def test_load_policy_registry(tmp_path: Path) -> None:
@@ -180,3 +256,59 @@ def test_project_live_models_merges_registry_snapshots_into_context(tmp_path: Pa
     assert projected.models_for_provider("cerebras")
     assert len(projected.models_for_provider("cerebras")) == 2
     assert projected.providers[0].models and len(projected.providers[0].models) == 2
+
+
+def test_project_live_models_refreshes_lookup_after_repeated_projection(tmp_path: Path) -> None:
+    from auto_router.config import (
+        AgentWorkerRegistry,
+        ProviderRegistry,
+        _project_live_models,
+        load_context_snapshot,
+    )
+    from auto_router.live_models import LiveModelSnapshot
+    from auto_router.models import ProviderConfig
+
+    providers = ProviderRegistry(
+        providers=[
+            ProviderConfig(
+                name="cerebras",
+                type="openai_compatible",
+                base_url="https://api.cerebras.ai/v1",
+                quota_class="fast_free",
+            )
+        ]
+    )
+    context = load_context_snapshot(tmp_path / "context.yaml", providers, AgentWorkerRegistry())
+    # Prime the lookup indexes before projection, as request scoring does in the
+    # mounted runtime (hydrate_live_models_from_registry reuses the same context).
+    assert context.model_for("first-live-model") is None
+
+    context = _project_live_models(
+        context,
+        providers,
+        [
+            LiveModelSnapshot(
+                provider="cerebras",
+                ok=True,
+                fetched_at=100,
+                expires_at=200,
+                models=[{"id": "first-live-model"}],
+            )
+        ],
+    )
+    assert context.model_for("first-live-model") is not None
+
+    context = _project_live_models(
+        context,
+        providers,
+        [
+            LiveModelSnapshot(
+                provider="cerebras",
+                ok=True,
+                fetched_at=100,
+                expires_at=200,
+                models=[{"id": "second-live-model"}],
+            )
+        ],
+    )
+    assert context.model_for("second-live-model") is not None
