@@ -278,7 +278,7 @@ providers:
     quota_class: local
     runtime_instance_id: destroyer-ornith
     models:
-      - alias: local/ornith-1.5-35b
+      - alias: local/destroyer-ornith
         provider_model: destroyer-ornith
         capabilities: [chat, reasoning, json, local_only, large_context, hermes_worker]
         context_window: 131072
