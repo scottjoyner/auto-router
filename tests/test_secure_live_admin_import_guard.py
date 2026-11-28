@@ -107,9 +107,20 @@ else:
 # keep the same fail-closed verdicts on both FastAPI generations.
 import auto_router.secure_live as secure_live_module
 from types import SimpleNamespace
+try:
+    from fastapi.routing import iter_route_contexts as _fastapi_iter_route_contexts
+except ImportError:
+    _fastapi_iter_route_contexts = None
 
 
 def new_style_contexts(routes):
+    # Delegate to FastAPI's supported effective-route view where available: it
+    # expands lazy _IncludedRouter entries (main_live.include_router) into
+    # materialized contexts with path/path_regex. The hand-rolled simulation
+    # below only fits older FastAPI that flattens routers at include time.
+    if _fastapi_iter_route_contexts is not None:
+        yield from _fastapi_iter_route_contexts(routes)
+        return
     for route in routes:
         yield SimpleNamespace(
             route=route,
