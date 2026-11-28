@@ -101,6 +101,40 @@ except RuntimeError as exc:
 else:
     raise AssertionError('retired legacy agent claim was admitted')
 
+# Simulate the FastAPI >=0.137.2 RouteContext shape, where effective
+# path/path_regex live on the context rather than on a materialized leaf.
+# The guard must resolve identity without a starlette_route attribute and
+# keep the same fail-closed verdicts on both FastAPI generations.
+import auto_router.secure_live as secure_live_module
+from types import SimpleNamespace
+
+
+def new_style_contexts(routes):
+    for route in routes:
+        yield SimpleNamespace(
+            route=route,
+            path=getattr(route, 'path', None),
+            path_regex=getattr(route, 'path_regex', None),
+        )
+
+
+secure_live_module.iter_route_contexts = new_style_contexts
+assert_mounted_admin_guards(app)
+assert_mounted_admin_guards(allowed)
+for candidate, expected in (
+    (unprotected, 'lacks compiled admin authentication'),
+    (inherited, 'lacks compiled admin authentication'),
+    (raw, 'unsupported mounted admin route type'),
+    (shadow, 'unsupported mounted admin route type'),
+    (retired, 'retired agent execution surface'),
+):
+    try:
+        assert_mounted_admin_guards(candidate)
+    except RuntimeError as exc:
+        assert expected in str(exc)
+    else:
+        raise AssertionError('new-style route context admitted ' + expected)
+
 print('MOUNTED_ROUTER_IMPORT_AUTH_GUARD_PASS')
 """
     result = subprocess.run(
