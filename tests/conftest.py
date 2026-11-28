@@ -36,6 +36,11 @@ LIVE_TREE_TESTS = frozenset({
     "test_refresh_provider_models_probes_all_enabled_providers_and_projects_context",
     "test_discovered_lmstudio_providers_include_context_services",
     "test_refresh_provider_models_replaces_stale_bootstrap_model_on_changed_node",
+    # Probes /v1/models on the configured fleet. On a host whose fleet serves a
+    # different inventory, declared models read as drift even though nothing
+    # in the code changed. The recorded-snapshot test still gates registry
+    # drift offline, so skipping this probe hides no real drift.
+    "test_registry_matches_live_hosts",
 })
 
 
