@@ -77,3 +77,55 @@ def test_guard_rejects_symlink_escape_and_root_itself(tmp_path):
     for path in (root / "escape" / "router.sqlite3", root):
         with pytest.raises(ValueError, match="container writable layer"):
             validate_database_placement("sqlite:///" + str(path), expected_root=str(root), required=True)
+
+
+# Hermetic guard contract table. Every path is an injected, synthetic absolute
+# string under a non-existent root, so os.path.realpath is an identity operation
+# here: no filesystem writes, no DB, no network, no dependence on the host cwd.
+_HERMETIC_ROOT = "/__placement_guard_test__/persistent"
+
+
+@pytest.mark.parametrize(
+    "url, resolved_path, persistent, supported",
+    [
+        # Four slashes = absolute path strictly below the persistent root.
+        (
+            "sqlite:////__placement_guard_test__/persistent/router.sqlite3",
+            _HERMETIC_ROOT + "/router.sqlite3",
+            True,
+            True,
+        ),
+        # Sibling with a shared string prefix is NOT under the root (boundary).
+        (
+            "sqlite:////__placement_guard_test__/persistent-other/router.sqlite3",
+            "/__placement_guard_test__/persistent-other/router.sqlite3",
+            False,
+            True,
+        ),
+        # The root directory itself is not a usable database path.
+        ("sqlite:////__placement_guard_test__/persistent", _HERMETIC_ROOT, False, True),
+        ("sqlite:///:memory:", ":memory:", False, True),
+        # A non-SQLite URL is reported unsupported, never treated as persistent.
+        ("postgresql://host/db", None, None, False),
+    ],
+)
+def test_database_placement_contract_with_injected_paths(url, resolved_path, persistent, supported):
+    report = validate_database_placement(url, expected_root=_HERMETIC_ROOT, required=False)
+    assert report == {
+        "configured_url": url,
+        "resolved_path": resolved_path,
+        "expected_persistent_root": _HERMETIC_ROOT,
+        "persistent": persistent,
+        "supported": supported,
+    }
+
+
+def test_required_rejects_non_persistent_but_test_context_is_explicit_escape_hatch():
+    with pytest.raises(ValueError, match="container writable layer"):
+        validate_database_placement("sqlite:///:memory:", expected_root=_HERMETIC_ROOT, required=True)
+
+    report = validate_database_placement(
+        "sqlite:///:memory:", expected_root=_HERMETIC_ROOT, required=True, test_context=True
+    )
+    assert report["persistent"] is False
+    assert report["supported"] is True
