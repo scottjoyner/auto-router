@@ -1,8 +1,25 @@
 # auto-router
 
+<!-- repo-entrypoint-guide:start -->
+## Repository guide
+
+**Role in the fleet:** This repository is the strict-offline protocol gateway; AssistX is the authority for node identity, loaded models, approvals, admission, and recovery. Read [Role](#role), [Strict offline mode](#strict-offline-mode), and [What the router does not own](#what-the-router-does-not-own) before adding a provider.
+
+**Safe validation:** Keep production dispatch and autoload disabled until the physical runtime, shared-slot accounting, route provenance, and stale/fenced-request behavior are independently verified.
+
+### Find your way
+
+- [Role](#role)
+- [Strict offline mode](#strict-offline-mode)
+- [What the router owns](#what-the-router-owns)
+- [Fleet loadout reconciliation safety](#fleet-loadout-reconciliation-safety)
+- [Verification](#verification)
+<!-- repo-entrypoint-guide:end -->
+
+
 Strict-offline OpenAI-compatible inference gateway for the AssistX fleet.
 
-On branch `full-auto-reconciliation-20260730`, `auto-router` is deliberately narrower than its earlier design. It no longer treats hosted quota, backlog scheduling, worker placement, model placement, or broad service discovery as production responsibilities.
+The reconciled `auto-router` design is deliberately narrower than its earlier design. The historical `full-auto-reconciliation-20260730` branch name is included here for provenance; this README is on the repository's default branch. It no longer treats hosted quota, backlog scheduling, worker placement, model placement, or broad service discovery as production responsibilities.
 
 ## Role
 
@@ -49,7 +66,16 @@ Before application state is built, the router validates every enabled provider a
 
 Allowed hosts include loopback, RFC1918 LAN addresses, Tailscale CGNAT addresses, approved `.ts.net`/`.lan`/`.local`/`.internal` names, and local Docker service names.
 
-Public inference providers—including Groq, Cerebras, OpenRouter, Grok, OpenAI, Anthropic, and hosted gateways—are not part of this deployment.
+Public inference providers—including Groq, Cerebras, OpenRouter, Grok, OpenAI, Anthropic, and hosted gateways—are not part of this deployment. The committed `config/context.yaml` follows the same rule: it contains only local nodes and providers, with no hosted inference lanes.
+
+### NPU lane environment
+
+The RyzenAI NPU provider on `xwing` is a local, low-priority auxiliary tier. Its endpoint is reached from the host, not from inside the router container:
+
+- `XWING_NPU_BASE_URL` — OpenAI-compatible RyzenAI NPU endpoint on the Docker host. Compose defaults it to `http://host.docker.internal:1236/v1`; override it when the router runs outside Docker or reaches the NPU over the tailnet. This value is used for both `base_url` and `access_urls` in `config/providers.yaml`.
+- `FASTFLOWLM_X1_NPU_BASE_URL` — separate FastFlowLM/Lemonade NPU lane on `x1`; defaults to `http://100.64.43.123:52625/v1`.
+
+Hosts must still be private/loopback/Tailscale addresses: strict-offline validation rejects public URLs even when supplied through these variables.
 
 ## What the router owns
 
@@ -217,7 +243,7 @@ Or:
 docker compose up -d --build
 ```
 
-The default Compose deployment is strict-offline, has autoload/unload and the in-process fleet dispatcher disabled, and does not mount Hermes or worktree execution state into the router.
+The default Compose deployment is strict-offline, has autoload/unload disabled, enables the in-process fleet dispatcher for bounded local dispatch (`AUTO_ROUTER_FLEET_DISPATCHER_ENABLED=true`), and does not mount Hermes or worktree execution state into the router. The reconciliation and integration overlays explicitly disable the dispatcher. The image runs as the unprivileged `router` user (UID/GID 1000); bind-mounted `./data` and `./artifacts` must be writable by that UID.
 
 ## Side-by-side migration start
 
@@ -265,6 +291,27 @@ curl http://127.0.0.1:8088/v1/models | jq
 ```
 
 A deployment is not admitted merely because `/v1/models` succeeds. Each physical model instance also needs a completion canary, fresh health/capacity observation, explicit container reachability evidence, and benchmark evidence before AssistX routes real work.
+
+### Accepted-drift waivers and the audit clock
+
+`config/provider_registry_accepted_drift.yaml` entries must carry a reason, an
+owner and a future `review_by` date. Rolling a date forward without a real
+review is the same as having no date. The waiver gate judges deadlines against
+a reproducible frozen date by default, so CI results stay comparable; an
+operator or audit can judge the same gate at a chosen date with either:
+
+```bash
+python tests/test_provider_registry_drift.py --as-of 2026-11-28
+pytest -q tests/test_provider_registry_drift.py --as-of 2026-11-28
+```
+
+The direct-script path assigns `AS_OF` from `--as-of` in its `__main__` block;
+the pytest path cannot run that block, so conftest maps `--as-of` into
+`AUTO_ROUTER_WAIVER_AS_OF`, which `as_of()` reads first. Both paths therefore
+honour the flag, through different variables (environment overrides `AS_OF`
+when both are present). Run the gate at the current date before waivers go
+stale — an overdue `review_by` fails deliberately until the drift is fixed or
+the waiver is re-reviewed with a real owner and justification.
 
 ## Remaining integration work
 

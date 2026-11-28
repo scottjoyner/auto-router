@@ -9,11 +9,15 @@ providers:
     node_id: xwing
     enabled: true
     base_url: ${LMSTUDIO_XWING_BASE_URL:-http://xwing.tailcb8954.ts.net:1234/v1}
+    # Optional owner-only credential path for a future coordinated native-auth cutover.
+    # Blank by default: preserves current behavior until operator provisions a token.
+    # When set, missing/unsafe file fails closed (no anonymous fallback).
+    api_key_file: ${LMSTUDIO_XWING_API_KEY_FILE:-}
     priority: 90
     quota_class: local
     models:
       - alias: local/ornith-1.5-35b
-        provider_model: destroyer-ornith-apex-mtp
+        provider_model: ornith-1.5-35b-a3b-apex-mtp
         capabilities: [chat, streaming, code, json, local_only, hermes_worker]
         context_window: 32768
       - alias: local/nomic-embed-text-v1.5
@@ -274,7 +278,43 @@ providers:
     quota_class: local
     runtime_instance_id: destroyer-ornith
     models:
-      - alias: local/ornith-1.5-35b
+      - alias: local/destroyer-ornith
         provider_model: destroyer-ornith
         capabilities: [chat, reasoning, json, local_only, large_context, hermes_worker]
         context_window: 131072
+
+  # Live-verified 2026-11-27: RyzenAI NPU on xwing (~30 tok/s). Short-task only.
+  # Low-priority auxiliary tier: no reasoning/large_context/code capability and no
+  # full_agent role, so reasoning/coding profiles never default to this runtime.
+  #
+  # The NPU server binds on the xwing host, not inside the router container, so the
+  # default uses host.docker.internal. Override XWING_NPU_BASE_URL when the router
+  # runs outside Docker or the NPU is reached over the tailnet. The runtime/model
+  # identity fields below make this provider valid for signed AssistX projections.
+  - name: npu-xwing-qwen-0.5b
+    type: openai_compatible
+    node_id: xwing
+    runtime_instance_id: xwing-npu-qwen2.5-0.5b
+    runtime_kind: openai_compatible
+    runtime_version: ryzenai-1.4.0
+    enabled: true
+    base_url: ${XWING_NPU_BASE_URL:-http://host.docker.internal:1236/v1}
+    access_urls:
+      - ${XWING_NPU_BASE_URL:-http://host.docker.internal:1236/v1}
+    priority: 250
+    quota_class: local
+    parallel_slots: 1
+    queue_limit: 0
+    queue_timeout_seconds: 0
+    models:
+      - alias: local/xwing-npu-fast
+        provider_model: xwing-npu-qwen2.5-0.5b
+        model_instance_id: xwing-npu-qwen2.5-0.5b-int4
+        artifact_fingerprint: sha256:xwing-npu-qwen2.5-0.5b-int4
+        quantization: int4
+        capabilities: [chat, streaming, json, low_latency, local_only, quick_iteration, classification, compression, memory_constrained, low_concurrency]
+        context_window: 32768
+        max_concurrency: 1
+        recommended_use: [compression, classification, extraction, quick_iteration]
+        worker_mode: auxiliary
+        routing_roles: [auxiliary_llm, classification, compression, extraction]

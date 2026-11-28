@@ -51,7 +51,7 @@ class _Generation:
         return True
 
 
-async def _invoke(app, token: str, payload: dict):
+async def _invoke(app, token: str, payload: dict, *, verified_owner=None):
     sent = []
     captured = {}
     encoded = json.dumps(payload).encode()
@@ -79,6 +79,9 @@ async def _invoke(app, token: str, payload: dict):
         "client": ("127.0.0.1", 12345),
         "server": ("test", 80),
     }
+
+    if verified_owner is not None:
+        scope["state"] = {"verified_owner": verified_owner}
 
     async def downstream(inner_scope, inner_receive, inner_send):
         body = await inner_receive()
@@ -287,3 +290,155 @@ async def test_executor_bounded_reader_refuses_nonbyte_chunks() -> None:
 
     with pytest.raises(ExecutorAuthError, match="must contain bytes"):
         await _read_body(receive, max_bytes=100)
+
+
+@pytest.mark.asyncio
+async def test_strict_owner_fence_matches_signed_and_authenticated_principal(
+    signing_key, monkeypatch
+):
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    claims = {"owner_issuer": "test-idp", "owner_subject": "person-a"}
+    principal = {**claims, "authenticated": True}
+    request = {"model": "auto/code", "messages": [{"role": "user", "content": "test"}],
+               "max_tokens": 2}
+    sent, body = await _invoke(
+        ExecutorInferenceAuthMiddleware, _token(signing_key, **claims),
+        request, verified_owner=principal
+    )
+    # Validly signed and independently bound owner is necessary but NOT
+    # sufficient for safe multi-host spend. Local _ATTEMPTS is not an issuer.
+    assert sent[0]["status"] == 503
+    assert not body
+
+
+@pytest.mark.asyncio
+async def test_strict_owner_fence_rejects_owner_switch(signing_key, monkeypatch):
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    request = {"model": "auto/code", "messages": [{"role": "user", "content": "x"}],
+               "max_tokens": 2}
+    sent, forwarded = await _invoke(
+        ExecutorInferenceAuthMiddleware,
+        _token(signing_key, owner_issuer="test-idp", owner_subject="person-a"),
+        request,
+        verified_owner={"owner_issuer":"test-idp","owner_subject":"person-b",
+                        "authenticated":True},
+    )
+    assert sent[0]["status"] == 401
+    assert not forwarded
+
+
+@pytest.mark.asyncio
+async def test_strict_owner_fence_ignores_forged_payload_owner(signing_key, monkeypatch):
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    request = {"model":"auto/code","messages":[{"role":"user","content":"x"}],
+               "max_tokens":2,
+               "metadata":{"verified_owner":{"owner_issuer":"test-idp",
+                                              "owner_subject":"person-a",
+                                              "authenticated":True}}}
+    sent, forwarded = await _invoke(
+        ExecutorInferenceAuthMiddleware,
+        _token(signing_key, owner_issuer="test-idp", owner_subject="person-a"),
+        request,
+    )
+    assert sent[0]["status"] == 401
+    assert not forwarded
+
+
+@pytest.mark.asyncio
+async def test_strict_owner_fence_denies_unowned_internal_token(monkeypatch):
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    monkeypatch.setenv("AUTO_ROUTER_INTERNAL_SERVICE_TOKEN", "internal-test-token")
+    monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_AUTH_REQUIRED", "true")
+    sent, forwarded = await _invoke(
+        ExecutorInferenceAuthMiddleware, "internal-test-token",
+        {"model": "auto/code", "messages": [{"role": "user", "content": "x"}],
+         "max_tokens": 2},
+    )
+    assert sent[0]["status"] == 401
+    assert not forwarded
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disable", ["false", "0", "off", "", "tru", "no"])
+async def test_executor_auth_toggle_never_bypasses_protected_model_effect(
+    monkeypatch, disable
+):
+    monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_AUTH_REQUIRED", disable)
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "false")
+    sent, forwarded = await _invoke(
+        ExecutorInferenceAuthMiddleware, "",
+        {"model": "auto/code", "messages": [{"role": "user", "content": "fake"}]},
+    )
+    assert sent[0]["status"] == 503
+    assert not forwarded
+
+
+@pytest.mark.asyncio
+async def test_internal_token_no_longer_bypasses_executor_or_budget(monkeypatch):
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "false")
+    monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_AUTH_REQUIRED", "true")
+    monkeypatch.setenv("AUTO_ROUTER_INTERNAL_SERVICE_TOKEN", "mock-internal-service")
+    sent, forwarded = await _invoke(
+        ExecutorInferenceAuthMiddleware, "mock-internal-service",
+        {"model": "auto/code", "messages": [{"role": "user", "content": "fake"}]},
+    )
+    assert sent[0]["status"] == 401
+    assert not forwarded
+
+
+@pytest.mark.asyncio
+async def test_signed_executor_cannot_smuggle_service_identity(signing_key, monkeypatch):
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "false")
+    sent, forwarded = await _invoke(
+        ExecutorInferenceAuthMiddleware, _token(signing_key),
+        {"model": "auto/code", "max_tokens": 16,
+         "metadata": {"assistx_service": {"authenticated": True}}},
+    )
+    assert sent[0]["status"] == 401
+    assert not forwarded
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fake_authority", [
+    {},
+    {"AUTO_ROUTER_OWNER_ATTEMPT_DB_PATH": "/tmp/fake-attempts.sqlite"},
+    {"AUTO_ROUTER_SHARED_LEDGER_VERIFIED": "true"},
+    {"AUTO_ROUTER_OWNER_ATTEMPT_DB_PATH": "/tmp/fake-attempts.sqlite",
+     "AUTO_ROUTER_SHARED_LEDGER_VERIFIED": "true"},
+])
+async def test_strict_owner_no_local_or_environment_override_of_shared_spend(
+    signing_key, monkeypatch, fake_authority,
+):
+    from auto_router import executor_auth
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    for key, value in fake_authority.items():
+        monkeypatch.setenv(key, value)
+    # Would be a real local accounting side effect. Never consume it when
+    # global resource authority is unverified.
+    monkeypatch.setattr(executor_auth._ATTEMPTS, "acquire",
+                        lambda *args: pytest.fail("process-local ledger consulted"))
+    claim = {"owner_issuer": "test-idp", "owner_subject": "person-a"}
+    payload = {"model": "auto/code", "max_tokens": 3,
+               "messages": [{"role": "user", "content": "fixture only"}]}
+    token = _token(signing_key, **claim)
+    for _ in range(2):
+        sent, forwarded = await _invoke(
+            ExecutorInferenceAuthMiddleware, token, payload,
+            verified_owner={**claim, "authenticated": True},
+        )
+        assert sent[0]["status"] == 503
+        assert not forwarded
+
+
+@pytest.mark.asyncio
+async def test_strict_owner_wrong_principal_still_denied_before_global_hold(
+    signing_key, monkeypatch,
+):
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    sent, forwarded = await _invoke(
+        ExecutorInferenceAuthMiddleware,
+        _token(signing_key, owner_issuer="idp", owner_subject="person-a"),
+        {"model": "auto/code", "max_tokens": 3},
+        verified_owner={"owner_issuer": "idp", "owner_subject": "person-b",
+                        "authenticated": True},
+    )
+    assert sent[0]["status"] == 401
+    assert not forwarded

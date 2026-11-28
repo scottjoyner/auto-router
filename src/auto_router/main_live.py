@@ -32,6 +32,7 @@ import auto_router.main as main_module
 from auto_router.access_paths import AccessPathChoice, RuntimeAccessPathSelector
 from auto_router.admission import RuntimeAdmissionController, RuntimeAdmissionLease
 from auto_router.assistx_routes import register_assistx_routes
+from auto_router.close_aware_stream import CloseAwareStream
 from auto_router.claim_fence import assert_executor_claim_current
 from auto_router.fleet_routes import router as fleet_router
 from auto_router.main import app, state
@@ -49,9 +50,22 @@ from auto_router.security import require_admin
 from auto_router.settings import get_settings
 from auto_router.strict_assistx_routes import install_strict_assistx_route_guard
 
-_RETIRED_INHERITED_PATHS = {
-    "/jobs/agent",
-}
+_RETIRED_INHERITED_PREFIX = "/jobs/agent"
+
+
+def _is_retired_inherited_agent_route(path: object) -> bool:
+    """Remove the complete legacy agent-execution namespace from the app.
+
+    Keeping GET /jobs/agent/{job_id} or /artifacts after retiring its POST
+    would still disclose task metadata and could resurrect a shared-token
+    claim path that belongs to separately signed node authority.
+    """
+    return (
+        isinstance(path, str)
+        and (path == _RETIRED_INHERITED_PREFIX
+             or path.startswith(_RETIRED_INHERITED_PREFIX + "/"))
+    )
+
 
 _ORIGINAL_DISPATCH = main_module._dispatch
 _ORIGINAL_DISPATCH_STREAM = main_module._dispatch_stream
@@ -71,7 +85,7 @@ def _remove_retired_inherited_routes() -> None:
     app.router.routes = [
         route
         for route in app.router.routes
-        if getattr(route, "path", None) not in _RETIRED_INHERITED_PATHS
+        if not _is_retired_inherited_agent_route(getattr(route, "path", None))
     ]
 
 
@@ -177,15 +191,26 @@ async def _admitted_dispatch(
         await lease.release()
 
 
-async def _release_stream_lease(
+def _release_stream_lease(
     body: AsyncIterator[bytes],
     lease: RuntimeAdmissionLease,
 ) -> AsyncIterator[bytes]:
-    try:
-        async for chunk in body:
-            yield chunk
-    finally:
-        await lease.release()
+    async def close() -> None:
+        try:
+            closer = getattr(body, "aclose", None)
+            if callable(closer):
+                await closer()
+        finally:
+            await lease.release()
+
+    async def iterate() -> AsyncIterator[bytes]:
+        try:
+            async for chunk in body:
+                yield chunk
+        finally:
+            await close()
+
+    return CloseAwareStream(iterate(), close)
 
 
 async def _admitted_dispatch_stream(
