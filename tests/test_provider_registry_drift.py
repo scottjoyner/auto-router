@@ -353,6 +353,44 @@ class ProviderRegistryDriftTests(unittest.TestCase):
                 self.assertEqual(as_of(), datetime.date.today())
                 self.assertGreater(as_of(), datetime.date(2026, 10, 4))
 
+    def test_as_of_precedence_is_hermetic(self):
+        """Clock resolution is pure: env > AS_OF > default, no real clock read.
+
+        This locks the contract 5d16125 established. Every source is injected,
+        so the test never consults the real clock, network, or DB, and a future
+        refactor cannot silently reorder the precedence: the env override must
+        win even when AS_OF is set, a whitespace-only override must be ignored,
+        and the final fallback must delegate to default_as_of().
+        """
+        env_key = "AUTO_ROUTER_WAIVER_AS_OF"
+        injected_default = datetime.date(1999, 1, 1)
+        # Patch the default clock so any accidental fallback returns an
+        # obviously wrong date instead of today's real one.
+        with mock.patch(__name__ + ".default_as_of", return_value=injected_default) as default:
+            # 1. env override wins over a fixed, injected AS_OF.
+            with mock.patch.dict(os.environ, {env_key: "2026-12-01"}):
+                with mock.patch(__name__ + ".AS_OF", datetime.date(2030, 1, 1)):
+                    self.assertEqual(as_of(), datetime.date(2026, 12, 1))
+                default.assert_not_called()
+
+            # 2. with no env override, a fixed injected AS_OF is returned.
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with mock.patch(__name__ + ".AS_OF", datetime.date(2027, 6, 15)):
+                    self.assertEqual(as_of(), datetime.date(2027, 6, 15))
+                default.assert_not_called()
+
+            # 3. a whitespace-only override is stripped and ignored.
+            with mock.patch.dict(os.environ, {env_key: "   "}):
+                with mock.patch(__name__ + ".AS_OF", datetime.date(2027, 6, 15)):
+                    self.assertEqual(as_of(), datetime.date(2027, 6, 15))
+                default.assert_not_called()
+
+            # 4. no env override and AS_OF None delegate to default_as_of().
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with mock.patch(__name__ + ".AS_OF", None):
+                    self.assertEqual(as_of(), injected_default)
+                default.assert_called_once_with()
+
     def test_accepted_drift_does_not_hide_unknown_drift(self):
         """Every waiver must correspond to real drift, or it rots into fiction.
 
