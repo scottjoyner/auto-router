@@ -15,7 +15,9 @@ Two properties, deliberately separated:
 1. **A live probe** (`test_registry_matches_live_hosts`) compares the registry
    against real `/v1/models` responses. Skipped when hosts are unreachable, and
    skipped rather than failed on a fleet-wide outage, because a powered-off node
-   is not evidence that a model does not exist.
+   is not evidence that a model does not exist. It also skips by default: the
+   probe asserts this host's fleet inventory, so conftest gates it behind
+   `AUTO_ROUTER_RUN_LIVE_TESTS=1`. Opted in with live data, drift still fails.
 
 2. **A recorded snapshot** (`test_registry_matches_recorded_snapshot`) compares
    against `config/provider_registry_snapshot.json`, captured from reachable
@@ -140,6 +142,38 @@ def _accepted_entry(provider: str, model: str) -> dict:
     return {}
 
 
+def live_probe_verdict(
+    missing: list[str], unreachable: list[str], answered: int
+) -> tuple[str, str]:
+    """Decide the live gate's outcome from probe observations.
+
+    ``answered`` counts providers that returned a non-empty ``/v1/models``
+    list. It is the proof that a usable live-model endpoint is available: a
+    refused socket and a proxy answering ``{"data": []}`` both leave it at
+    zero, and neither says anything about whether a declared model is wrong.
+    Skip then; once a real catalogue exists, a MISSING is drift and must fail.
+    Do not use the count of confirmed models as this signal - a host serving
+    only wrong ids would then skip instead of reporting the drift.
+
+    Returns ``(verdict, detail)`` with verdict ``"skip"``, ``"fail"`` or
+    ``"pass"``, so the decision can be tested without touching the fleet.
+    """
+    if answered == 0:
+        tried = ", ".join(unreachable) or "no host returned a model list"
+        return (
+            "skip",
+            f"no live /v1/models data available (tried: {tried}); "
+            "an unreachable or empty fleet is not evidence of registry drift",
+        )
+    if missing:
+        return (
+            "fail",
+            "registry advertises models the fleet does not serve:\n  "
+            + "\n  ".join(missing),
+        )
+    return "pass", ""
+
+
 class ProviderRegistryDriftTests(unittest.TestCase):
     """The registry must describe the fleet, not a memory of the fleet."""
 
@@ -200,22 +234,26 @@ class ProviderRegistryDriftTests(unittest.TestCase):
     def test_registry_matches_live_hosts(self):
         """Direct comparison against the fleet. Skipped, never failed, when down.
 
-        A MISSING is real drift and fails. An UNREACHABLE host tells us nothing
-        about whether the model exists, so it skips: failing here would make a
-        powered-off node indistinguishable from a config bug and invite deleting
-        live registry entries.
+        A MISSING is real drift and fails once a live endpoint answered. An
+        UNREACHABLE host tells us nothing about whether the model exists, so a
+        fleet with no usable model data skips: failing would make a powered-off
+        node indistinguishable from a config bug and invite deleting live
+        registry entries. conftest skips this host-specific probe by default;
+        with AUTO_ROUTER_RUN_LIVE_TESTS=1 on the provisioned host, drift fails.
         """
         registry = drift.load_providers(REGISTRY)
         accepted = _accepted_keys()
         missing: list[str] = []
         unreachable: list[str] = []
-        ok = 0
+        answered = 0
 
         for provider in registry:
             served = drift.fetch_served_models_with_fallback(provider)
             if served is None:
                 unreachable.append(provider.name)
                 continue
+            if served:
+                answered += 1
             # Probe twice. LM Studio evicts and loads models on its own: during
             # this work x1-370 served four models, then one, then four again
             # within the hour, with no operator action. A single probe therefore
@@ -229,23 +267,15 @@ class ProviderRegistryDriftTests(unittest.TestCase):
             else:
                 churned = False
             for model in provider.models:
-                if model in served:
-                    ok += 1
-                elif (provider.name, model) not in accepted:
+                if model not in served and (provider.name, model) not in accepted:
                     kind = " (churning)" if churned else ""
                     missing.append(f"{provider.name}: {model}{kind}")
 
-        if unreachable and ok == 0:
-            self.skipTest(
-                f"no provider answered /v1/models (tried: {', '.join(unreachable)}); "
-                "this looks like a fleet outage, not registry drift"
-            )
-
-        self.assertFalse(
-            missing,
-            "registry advertises models the fleet does not serve:\n  "
-            + "\n  ".join(missing),
-        )
+        verdict, detail = live_probe_verdict(missing, unreachable, answered)
+        if verdict == "skip":
+            self.skipTest(detail)
+        if verdict == "fail":
+            self.fail(detail)
         if unreachable:
             print(f"note: {len(unreachable)} provider(s) unreachable, not asserted about: {unreachable}")
 
@@ -455,6 +485,46 @@ class ProviderRegistryDriftTests(unittest.TestCase):
         # different from None. Assert the classifier keeps them apart.
         self.assertIsNotNone([])
         self.assertNotEqual(result, [])
+
+    def test_live_probe_verdict_skips_without_usable_live_data(self):
+        """No live model list means skip, whether hosts refused or answered empty."""
+        verdict, detail = live_probe_verdict(["xwing: renamed-model"], ["xwing"], 0)
+        self.assertEqual(verdict, "skip")
+        self.assertIn("no live /v1/models data", detail)
+        self.assertIn("xwing", detail)
+
+        # A proxy answering {"data": []} is not a live model catalogue either.
+        # Without this, an empty catalogue turns into a MISSING finding.
+        verdict, _ = live_probe_verdict(["xwing: renamed-model"], [], 0)
+        self.assertEqual(verdict, "skip")
+
+    def test_live_probe_verdict_fails_on_drift_with_live_data(self):
+        """Once a catalogue exists, MISSING is real drift and must fail."""
+        verdict, detail = live_probe_verdict(["xwing: renamed-model"], [], 2)
+        self.assertEqual(verdict, "fail")
+        self.assertIn("xwing: renamed-model", detail)
+
+        # A host serving only wrong ids still answered with live data. Counting
+        # confirmed models as the gate's signal would skip exactly this drift.
+        verdict, _ = live_probe_verdict(["xwing: renamed-model"], [], 1)
+        self.assertEqual(verdict, "fail")
+
+    def test_live_probe_verdict_does_not_hide_drift_next_to_an_outage(self):
+        """A partially down fleet still fails on models a live host does not serve."""
+        verdict, _ = live_probe_verdict([], ["dead-node"], 3)
+        self.assertEqual(verdict, "pass")
+        verdict, _ = live_probe_verdict(["live-node: wrong"], ["dead-node"], 3)
+        self.assertEqual(verdict, "fail")
+
+    def test_live_probe_is_gated_as_host_specific(self):
+        """conftest must skip the probe by default; opt-in restores the gate."""
+        spec = importlib.util.spec_from_file_location(
+            "_drift_conftest_probe", ROOT / "tests" / "conftest.py"
+        )
+        assert spec is not None and spec.loader is not None
+        conftest = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(conftest)
+        self.assertIn("test_registry_matches_live_hosts", conftest.LIVE_TREE_TESTS)
 
 
 if __name__ == "__main__":
