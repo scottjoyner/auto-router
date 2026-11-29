@@ -289,3 +289,61 @@ def test_project_live_models_refreshes_lookup_after_repeated_projection(tmp_path
         ],
     )
     assert context.model_for("second-live-model") is not None
+
+
+def test_project_live_models_preserves_models_for_id_scoped_provider(tmp_path: Path) -> None:
+    """A provider id different from its name must not detach its models."""
+    from auto_router.config import (
+        AgentWorkerRegistry,
+        ProviderRegistry,
+        _project_live_models,
+        load_context_snapshot,
+    )
+    from auto_router.live_models import LiveModelSnapshot
+    from auto_router.models import ModelConfig, ProviderConfig
+
+    providers = ProviderRegistry(
+        providers=[
+            ProviderConfig(
+                id="cerebras-live",
+                name="cerebras",
+                type="openai_compatible",
+                base_url="https://api.cerebras.ai/v1",
+                quota_class="fast_free",
+                models=[
+                    ModelConfig(
+                        alias="cerebras/flash-reasoner",
+                        provider_model="gpt-oss-120b",
+                        capabilities={"chat"},
+                    )
+                ],
+            )
+        ]
+    )
+    context = load_context_snapshot(tmp_path / "context.yaml", providers, AgentWorkerRegistry())
+    # Prime the cache as request scoring does before projection.
+    assert context.model_for("gpt-oss-120b") is not None
+
+    context = _project_live_models(
+        context,
+        providers,
+        [
+            LiveModelSnapshot(
+                provider="cerebras-live",
+                ok=True,
+                fetched_at=100,
+                expires_at=200,
+                models=[
+                    {"id": "gpt-oss-120b", "owned_by": "cerebras"},
+                    {"id": "new-live-model", "owned_by": "cerebras"},
+                ],
+            )
+        ],
+    )
+
+    provider = context.provider_for("cerebras")
+    assert provider is not None
+    assert {model.provider_model for model in provider.models} == {"gpt-oss-120b", "new-live-model"}
+    # Both the canonical name and the id alias must resolve the same models.
+    assert len(context.models_for_provider("cerebras")) == 2
+    assert len(context.models_for_provider("cerebras-live")) == 2

@@ -390,8 +390,16 @@ class ContextSnapshot(BaseModel):
 
     def models_for_provider(self, provider_name: str) -> list[ContextModel]:
         provider = self.provider_for(provider_name)
-        target = provider.provider if provider is not None else provider_name.strip().lower()
-        return [model for model in self.all_models() if (model.provider or "").strip().lower() == target]
+        if provider is None:
+            targets = {provider_name.strip().lower()}
+        else:
+            # ContextModel.provider may hold a provider's id rather than its
+            # canonical ContextProvider.provider name.
+            targets = {
+                provider.provider.strip().lower(),
+                *(alias.strip().lower() for alias in provider.aliases),
+            }
+        return [model for model in self.all_models() if str(model.provider or "").strip().lower() in targets]
 
     def services_for_node(self, node_id: str) -> list[ContextService]:
         return [service for service in self.all_services() if service.node_id == node_id]

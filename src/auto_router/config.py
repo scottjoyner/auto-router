@@ -527,7 +527,16 @@ def _project_live_models(
             live_model_map[live_model.model_id] = merged
     snapshot.models = sorted(live_model_map.values(), key=lambda item: (item.priority, item.provider or "", item.name.lower()))
     for provider in snapshot.providers:
-        provider.models = [model for model in snapshot.models if model.provider == provider.provider]
+        # Models are scoped by the provider config's id when it differs from its
+        # name, while ContextProvider.provider holds the canonical name. Match
+        # on either so live projection cannot silently empty provider.models.
+        provider_keys = {
+            provider.provider.strip().lower(),
+            *(alias.strip().lower() for alias in provider.aliases),
+        }
+        provider.models = [
+            model for model in snapshot.models if str(model.provider or "").strip().lower() in provider_keys
+        ]
     # model_for() builds the lookup indexes while matching live records above, so
     # the in-place model/provider rewrites leave those indexes stale unless they
     # are dropped here (e.g. newly discovered live models stay unresolvable).
