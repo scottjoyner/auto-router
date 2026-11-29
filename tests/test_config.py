@@ -391,3 +391,69 @@ def test_project_live_models_accepts_snapshot_keyed_by_provider_name(tmp_path: P
     assert projected.model_for("name-keyed-live-model") is not None
     assert any(model.provider == "cerebras-live" for model in projected.models)
     assert len(projected.models_for_provider("cerebras")) == 1
+
+
+def test_project_live_models_keeps_shared_model_id_per_provider(tmp_path: Path) -> None:
+    """Two providers serving the same model id must not steal each other's model."""
+    from auto_router.config import (
+        AgentWorkerRegistry,
+        ProviderRegistry,
+        _project_live_models,
+        load_context_snapshot,
+    )
+    from auto_router.live_models import LiveModelSnapshot
+    from auto_router.models import ModelConfig, ProviderConfig
+
+    providers = ProviderRegistry(
+        providers=[
+            ProviderConfig(
+                id="pa",
+                name="alpha",
+                type="openai_compatible",
+                base_url="http://alpha.example/v1",
+                quota_class="fast_free",
+                models=[
+                    ModelConfig(
+                        alias="alpha/shared",
+                        provider_model="shared-model",
+                        capabilities={"chat"},
+                    )
+                ],
+            ),
+            ProviderConfig(
+                id="pb",
+                name="beta",
+                type="openai_compatible",
+                base_url="http://beta.example/v1",
+                quota_class="fast_free",
+                models=[
+                    ModelConfig(
+                        alias="beta/shared",
+                        provider_model="shared-model",
+                        capabilities={"chat"},
+                    )
+                ],
+            ),
+        ]
+    )
+    context = load_context_snapshot(tmp_path / "context.yaml", providers, AgentWorkerRegistry())
+    projected = _project_live_models(
+        context,
+        providers,
+        [
+            LiveModelSnapshot(
+                provider=provider_id,
+                ok=True,
+                fetched_at=100,
+                expires_at=200,
+                models=[{"id": "shared-model", "owned_by": "fleet"}],
+            )
+            for provider_id in ("pa", "pb")
+        ],
+    )
+
+    assert {model.model_id for model in projected.models} == {"pa.shared-model", "pb.shared-model"}
+    alpha_models = [model.model_id for model in projected.models_for_provider("alpha")]
+    beta_models = [model.model_id for model in projected.models_for_provider("beta")]
+    assert alpha_models == ["pa.shared-model"]
+    assert beta_models == ["pb.shared-model"]

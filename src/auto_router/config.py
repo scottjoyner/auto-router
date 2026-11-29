@@ -517,6 +517,7 @@ def _project_live_models(
             if key and key.strip():
                 provider_map.setdefault(key.strip().lower(), provider)
     live_model_map = {model.model_id: model for model in snapshot.models}
+    consumed: set[str] = set()
     for live_snapshot in live_snapshots:
         provider_config = provider_map.get(live_snapshot.provider.strip().lower())
         if provider_config is None:
@@ -524,10 +525,20 @@ def _project_live_models(
         provider_context = snapshot.provider_for(live_snapshot.provider)
         for record in live_snapshot.models:
             live_model = _live_model_context(provider_config, record, provider_context)
-            matched = snapshot.model_for(live_model.provider_model) or snapshot.model_for(live_model.name)
+            # Prefer the provider-scoped id: a bare provider_model/name lookup is
+            # global and would let one provider steal another's identically
+            # named model (e.g. two runtimes both serving "gpt-oss-120b").
+            matched = live_model_map.get(live_model.model_id)
+            if matched is None:
+                for key in (live_model.provider_model, live_model.name):
+                    candidate = snapshot.model_for(key)
+                    if candidate is not None and candidate.model_id not in consumed:
+                        matched = candidate
+                        break
             if matched is None:
                 live_model_map[live_model.model_id] = live_model
                 continue
+            consumed.add(matched.model_id)
             merged = _merge_live_model(matched, live_model)
             if matched.model_id != live_model.model_id:
                 live_model_map.pop(matched.model_id, None)
