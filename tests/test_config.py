@@ -121,6 +121,49 @@ def test_xwing_npu_is_excluded_from_reasoning_stage() -> None:
     assert all(candidate.provider.name != "npu-xwing-qwen-0.5b" for candidate in stage.candidates)
 
 
+def test_graph_sensing_calls_are_not_npu_short_task_work() -> None:
+    """Graph/sensing MCP calls need full tool-capable workers, not the NPU.
+
+    The committed fleet declares ``npu-xwing-qwen-0.5b`` (:1236) as a low-priority
+    auxiliary tier: it advertises quick_iteration/low_latency but no tool_use or
+    reasoning. A graph/sensing call is a tool-bearing reasoning task, so it must
+    stay on a full worker and must never be classified into a short-task
+    quick-iteration draft (where that NPU would otherwise be eligible).
+    """
+    from auto_router.models import RouterRequest, StagePurpose
+    from auto_router.policy import PolicyEngine
+
+    config_root = Path(__file__).resolve().parents[1] / "config"
+    providers = load_provider_registry(config_root / "providers.yaml")
+    policies = load_policy_registry(config_root / "policies.yaml")
+    engine = PolicyEngine(providers, policies, default_profile="interactive_balanced")
+    request = RouterRequest(
+        request_id="graph-sensing-1",
+        route="chat_completions",
+        metadata={
+            "task_kind": "graph",
+            "task_family": "sensing",
+            "service_type": "graph_database",
+        },
+        tools=[{"type": "function", "function": {"name": "graph.query"}}],
+    )
+
+    plan = engine.plan(request)
+
+    # Full-workload final stage, not a quick/short-task draft profile.
+    assert plan.profile_name not in {"local_planner", "flash_start_planner"}
+    assert plan.stages[0].purpose == StagePurpose.final
+    assert "quick_iteration" not in plan.stages[0].required_capabilities
+    # Capability gate: graph/sensing tools require tool_use, which the auxiliary
+    # :1236 NPU does not advertise, so it cannot be selected for any stage.
+    assert plan.stages[0].candidates
+    for stage in plan.stages:
+        for candidate in stage.candidates:
+            assert "tool_use" in candidate.model.capabilities
+            assert candidate.provider.name != "npu-xwing-qwen-0.5b"
+            assert "1236" not in candidate.provider.base_url
+
+
 def test_load_policy_registry(tmp_path: Path) -> None:
     config = tmp_path / "policies.yaml"
     config.write_text(
