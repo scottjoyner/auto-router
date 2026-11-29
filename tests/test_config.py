@@ -347,3 +347,47 @@ def test_project_live_models_preserves_models_for_id_scoped_provider(tmp_path: P
     # Both the canonical name and the id alias must resolve the same models.
     assert len(context.models_for_provider("cerebras")) == 2
     assert len(context.models_for_provider("cerebras-live")) == 2
+
+
+def test_project_live_models_accepts_snapshot_keyed_by_provider_name(tmp_path: Path) -> None:
+    """Live snapshots keyed by canonical name must project onto id-scoped configs."""
+    from auto_router.config import (
+        AgentWorkerRegistry,
+        ProviderRegistry,
+        _project_live_models,
+        load_context_snapshot,
+    )
+    from auto_router.live_models import LiveModelSnapshot
+    from auto_router.models import ProviderConfig
+
+    providers = ProviderRegistry(
+        providers=[
+            ProviderConfig(
+                id="cerebras-live",
+                name="cerebras",
+                type="openai_compatible",
+                base_url="https://api.cerebras.ai/v1",
+                quota_class="fast_free",
+            )
+        ]
+    )
+    context = load_context_snapshot(tmp_path / "context.yaml", providers, AgentWorkerRegistry())
+    assert context.model_for("name-keyed-live-model") is None
+
+    projected = _project_live_models(
+        context,
+        providers,
+        [
+            LiveModelSnapshot(
+                provider="cerebras",
+                ok=True,
+                fetched_at=100,
+                expires_at=200,
+                models=[{"id": "name-keyed-live-model", "owned_by": "cerebras"}],
+            )
+        ],
+    )
+
+    assert projected.model_for("name-keyed-live-model") is not None
+    assert any(model.provider == "cerebras-live" for model in projected.models)
+    assert len(projected.models_for_provider("cerebras")) == 1

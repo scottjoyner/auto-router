@@ -224,3 +224,33 @@ def test_context_snapshot_deduplicates_services_by_id_with_nested_precedence() -
     assert len(services) == 1
     assert services[0].name == "Provider Level"
     assert services[0].provider == "cerebras"
+
+
+def test_services_for_provider_matches_id_scoped_provider(tmp_path) -> None:
+    """Bootstrap services use the config id, lookups accept id and canonical name."""
+    providers = ProviderRegistry.model_validate(
+        {
+            "providers": [
+                {
+                    "id": "cerebras-live",
+                    "name": "cerebras",
+                    "type": "openai_compatible",
+                    "enabled": True,
+                    "base_url": "https://api.cerebras.ai/v1",
+                    "priority": 10,
+                    "quota_class": "fast_free",
+                }
+            ]
+        }
+    )
+    agents = AgentWorkerRegistry.model_validate({"agent_workers": []})
+
+    snapshot = load_context_snapshot(tmp_path / "assistx-context.yaml", providers, agents)
+
+    assert snapshot.services[0].provider == "cerebras-live"
+    assert [service.service_id for service in snapshot.services_for_provider("cerebras")] == [
+        "provider.cerebras-live.api"
+    ]
+    assert [service.service_id for service in snapshot.services_for_provider("cerebras-live")] == [
+        "provider.cerebras-live.api"
+    ]

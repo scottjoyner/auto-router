@@ -508,10 +508,17 @@ def _project_live_models(
     providers: ProviderRegistry,
     live_snapshots: list[LiveModelSnapshot],
 ) -> ContextSnapshot:
-    provider_map = {provider.id or provider.name: provider for provider in providers.providers}
+    # Live model snapshots may be keyed by either the provider config id or its
+    # canonical name; accept both so an id-scoped provider is never silently
+    # skipped during projection. The id wins when both keys resolve.
+    provider_map: dict[str, ProviderConfig] = {}
+    for provider in providers.providers:
+        for key in (provider.id, provider.name):
+            if key and key.strip():
+                provider_map.setdefault(key.strip().lower(), provider)
     live_model_map = {model.model_id: model for model in snapshot.models}
     for live_snapshot in live_snapshots:
-        provider_config = provider_map.get(live_snapshot.provider)
+        provider_config = provider_map.get(live_snapshot.provider.strip().lower())
         if provider_config is None:
             continue
         provider_context = snapshot.provider_for(live_snapshot.provider)

@@ -388,25 +388,37 @@ class ContextSnapshot(BaseModel):
                 services[service.service_id] = service
         return sorted(services.values(), key=lambda item: (item.priority, item.name.lower()))
 
-    def models_for_provider(self, provider_name: str) -> list[ContextModel]:
-        provider = self.provider_for(provider_name)
+    def _provider_keys(self, provider_name: str, provider: ContextProvider | None) -> set[str]:
+        """Names a provider may be scoped by, including its config id alias."""
         if provider is None:
-            targets = {provider_name.strip().lower()}
-        else:
-            # ContextModel.provider may hold a provider's id rather than its
-            # canonical ContextProvider.provider name.
-            targets = {
-                provider.provider.strip().lower(),
-                *(alias.strip().lower() for alias in provider.aliases),
-            }
-        return [model for model in self.all_models() if str(model.provider or "").strip().lower() in targets]
+            return {provider_name.strip().lower()}
+        return {
+            provider.provider.strip().lower(),
+            *(alias.strip().lower() for alias in provider.aliases),
+        }
+
+    def models_for_provider(self, provider_name: str) -> list[ContextModel]:
+        # ContextModel.provider may hold a provider's id rather than its
+        # canonical ContextProvider.provider name.
+        targets = self._provider_keys(provider_name, self.provider_for(provider_name))
+        return [
+            model
+            for model in self.all_models()
+            if str(model.provider or "").strip().lower() in targets
+        ]
 
     def services_for_node(self, node_id: str) -> list[ContextService]:
         return [service for service in self.all_services() if service.node_id == node_id]
 
     def services_for_provider(self, provider_name: str) -> list[ContextService]:
-        target = self.canonical_provider_name(provider_name)
-        return [service for service in self.all_services() if (service.provider or "").strip().lower() == target]
+        # ContextService.provider is set from the provider config id when it
+        # differs from the canonical name, so accept both just like models.
+        targets = self._provider_keys(provider_name, self.provider_for(provider_name))
+        return [
+            service
+            for service in self.all_services()
+            if str(service.provider or "").strip().lower() in targets
+        ]
 
     def _model_key(self, model: ContextModel) -> str:
         provider = str(model.provider or "").strip().lower()
