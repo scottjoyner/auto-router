@@ -3,9 +3,10 @@ from __future__ import annotations
 import email.utils
 import os
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
-from collections.abc import AsyncIterator
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -28,6 +29,18 @@ class ProviderError(RuntimeError):
         self.retryable = retryable
         self.retry_after_seconds = retry_after_seconds
         self.headers = headers or {}
+
+
+def _safe_endpoint(url: str) -> str:
+    """Return a diagnostic URL without credentials, query, or fragment.
+
+    Health and probe-history errors are persisted and surfaced on admin pages,
+    so they must name the failing runtime endpoint without echoing tokens or
+    arbitrary upstream response content.
+    """
+    parsed = urlsplit(url)
+    netloc = parsed.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parsed.scheme, netloc, parsed.path, "", "")).rstrip("/")
 
 
 @dataclass
@@ -80,19 +93,21 @@ class OpenAICompatibleProvider:
     async def health(self) -> ProviderHealth:
         if not self.is_configured():
             return ProviderHealth(provider=self.name, ok=False, detail="missing API key")
+        url = f"{self.config.base_url.rstrip('/')}/models"
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.get(
-                    f"{self.config.base_url.rstrip('/')}/models",
-                    headers=self._headers(),
-                )
+                response = await client.get(url, headers=self._headers())
             # 401/403 mean denied credentials, not a healthy loaded model.
             # Redirects and all other non-2xx codes also fail readiness.
             if 200 <= response.status_code < 300:
                 return ProviderHealth(provider=self.name, ok=True, detail=f"HTTP {response.status_code}")
             return ProviderHealth(provider=self.name, ok=False, detail=f"HTTP {response.status_code}")
         except Exception as exc:  # pragma: no cover - network dependent
-            return ProviderHealth(provider=self.name, ok=False, detail=str(exc))
+            return ProviderHealth(
+                provider=self.name,
+                ok=False,
+                detail=f"{_safe_endpoint(url)}: {type(exc).__name__}",
+            )
 
     async def list_models(self) -> list[dict[str, Any]]:
         if not self.is_configured():
@@ -101,10 +116,14 @@ class OpenAICompatibleProvider:
         try:
             async with httpx.AsyncClient(timeout=min(self.timeout_seconds, 30.0)) as client:
                 response = await client.get(url, headers=self._headers())
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
             # Transport exceptions may echo query parameters or credential data.
-            # Preserve the failure category, never upstream exception text.
-            raise ProviderError(f"provider {self.name} model discovery failed") from None
+            # Name the exact endpoint and preserve the failure category, never
+            # upstream exception text.
+            raise ProviderError(
+                f"provider {self.name} model discovery failed at {_safe_endpoint(url)} "
+                f"({type(exc).__name__})"
+            ) from None
         if response.status_code >= 400:
             raise ProviderError(
                 f"provider {self.name} model discovery returned HTTP {response.status_code}",
@@ -160,8 +179,11 @@ class OpenAICompatibleProvider:
         try:
             async with self._client() as client:
                 response = await client.post(url, headers=self._headers(), json=payload)
-        except httpx.HTTPError:
-            raise ProviderError(f"provider {self.name} request failed") from None
+        except httpx.HTTPError as exc:
+            raise ProviderError(
+                f"provider {self.name} request failed at {_safe_endpoint(url)} "
+                f"({type(exc).__name__})"
+            ) from None
         if response.status_code >= 400:
             retryable = response.status_code in {408, 409, 425, 429, 500, 502, 503, 504}
             raise ProviderError(
@@ -182,9 +204,12 @@ class OpenAICompatibleProvider:
         stream_cm = client.stream("POST", url, headers=self._headers(), json=payload)
         try:
             response = await stream_cm.__aenter__()
-        except Exception:
+        except Exception as exc:
             await client.aclose()
-            raise ProviderError(f"provider {self.name} request failed") from None
+            raise ProviderError(
+                f"provider {self.name} request failed at {_safe_endpoint(url)} "
+                f"({type(exc).__name__})"
+            ) from None
         if response.status_code >= 400:
             # The upstream error body and arbitrary headers are untrusted and
             # can echo prompts, secrets or credential material. Do not buffer
@@ -339,13 +364,18 @@ class LMStudioProvider(OpenAICompatibleProvider):
         if not self.is_configured():
             raise ProviderError(f"provider {self.name} is not configured", retryable=True)
         native_root = self._lmstudio_native_root()
+        native_url = f"{native_root}/api/v1/models"
         try:
             async with httpx.AsyncClient(timeout=min(self.timeout_seconds, 30.0)) as client:
-                response = await client.get(f"{native_root}/api/v1/models", headers=self._headers())
-        except httpx.HTTPError:
+                response = await client.get(native_url, headers=self._headers())
+        except httpx.HTTPError as exc:
             # Transport exceptions may echo query parameters or credential data.
-            # Preserve the failure category, never upstream exception text.
-            raise ProviderError(f"provider {self.name} model discovery failed") from None
+            # Name the exact native endpoint and preserve the failure category,
+            # never upstream exception text.
+            raise ProviderError(
+                f"provider {self.name} model discovery failed at {_safe_endpoint(native_url)} "
+                f"({type(exc).__name__})"
+            ) from None
         if response.status_code >= 400:
             # A bare llama-server exposes no LM Studio native API (404). The
             # OpenAI-compatible listing still names the model being served, but it
@@ -394,9 +424,10 @@ class LMStudioProvider(OpenAICompatibleProvider):
 
     async def health(self) -> ProviderHealth:
         native_root = self._lmstudio_native_root()
+        native_url = f"{native_root}/api/v1/models"
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.get(f"{native_root}/api/v1/models", headers=self._headers())
+                response = await client.get(native_url, headers=self._headers())
             if response.status_code == 200:
                 data = response.json()
                 models = data.get("models") or []
@@ -428,8 +459,18 @@ class LMStudioProvider(OpenAICompatibleProvider):
                     detail += f" ({total_loaded_ctx // 1024}k total ctx)"
                 return ProviderHealth(provider=self.name, ok=True, detail=detail, metadata={"type": "lmstudio", "loaded_models": loaded_models, "raw_model_count": len(models)})
             return await super().health()
-        except Exception:
-            return await super().health()
+        except Exception as exc:
+            # A dead native endpoint and a dead compatibility endpoint are both
+            # actionable facts; keep both names in the persisted diagnostic.
+            native_failure = f"{_safe_endpoint(native_url)}: {type(exc).__name__}"
+            fallback = await super().health()
+            if fallback.ok:
+                return fallback
+            return ProviderHealth(
+                provider=self.name,
+                ok=False,
+                detail=f"{native_failure}; {fallback.detail}",
+            )
 
     def _lmstudio_native_root(self) -> str:
         base_url = self.config.base_url.rstrip("/")

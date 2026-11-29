@@ -93,6 +93,29 @@ async def fetch_provider_models(provider: ProviderConfig) -> list[dict[str, Any]
 _LIVE_OK_STATE: dict[str, bool] = {}
 _LIVE_SIG_STATE: dict[str, str | None] = {}
 
+# A dead endpoint must not age back into rotation when its failure probe goes
+# stale. Persist a failure heartbeat at a bounded cadence (well inside the 300s
+# failure-snapshot TTL) so the liveness gate keeps seeing fresh evidence. This
+# is probe-history bookkeeping only: it never records a circuit failure, so a
+# known-dead node is excluded before request attempts can trip/flap a breaker.
+_FAILURE_PROBE_REFRESH_SECONDS = 60
+_LIVE_FAILURE_PROBE_AT: dict[str, int] = {}
+
+
+def background_probeable_providers(providers: list[ProviderConfig]) -> list[ProviderConfig]:
+    """Local runtimes covered by the continuous model/health poll.
+
+    LM Studio nodes and local OpenAI-compatible runtimes (notably the x1 NPU
+    lanes) are both real fleet endpoints. Excluding the latter from background
+    probes left them routable until request failures tripped a circuit.
+    """
+    return [
+        provider
+        for provider in providers
+        if provider.type == "lmstudio"
+        or str(getattr(provider, "quota_class", "")).strip().lower() == "local"
+    ]
+
 
 async def refresh_provider_models(state: Any, providers: list[ProviderConfig]) -> list[dict[str, Any]]:
     """Fetch /v1/models for every provider concurrently and fold the results into
@@ -101,9 +124,10 @@ async def refresh_provider_models(state: Any, providers: list[ProviderConfig]) -
     cheap while still propagating model swaps (e.g. a node loading a medium/large
     model in place of its 3B) into routing instantly.
 
-    The sqlite registry is only written when a provider's up/down state or model
-    signature actually changes -- a stable fleet otherwise just updates the
-    in-memory cache, avoiding a blocking DB write every poll cycle."""
+    The sqlite registry is written when a provider's up/down state or model
+    signature changes, plus a bounded heartbeat for a provider that keeps
+    failing. A stable healthy fleet otherwise just updates the in-memory cache,
+    avoiding a blocking DB write every poll cycle."""
 
     async def _refresh_one(item: ProviderConfig) -> dict[str, Any]:
         started = time.perf_counter()
@@ -125,15 +149,25 @@ async def refresh_provider_models(state: Any, providers: list[ProviderConfig]) -
         )
         _LIVE_OK_STATE[provider] = ok
         _LIVE_SIG_STATE[provider] = signature
+        if ok:
+            _LIVE_FAILURE_PROBE_AT.pop(provider, None)
+        failure_probe_due = not ok and (
+            provider not in _LIVE_FAILURE_PROBE_AT
+            or snapshot.fetched_at - _LIVE_FAILURE_PROBE_AT[provider]
+            >= _FAILURE_PROBE_REFRESH_SECONDS
+        )
+        should_persist = changed or failure_probe_due
         registry_error: str | None = None
         probe: dict[str, Any] | None = None
-        if changed and hasattr(state, "model_registry"):
+        if should_persist and hasattr(state, "model_registry"):
             try:
                 previous = await asyncio.to_thread(state.model_registry.latest_for_provider, provider)
                 await asyncio.to_thread(state.model_registry.save_snapshot, snapshot)
                 probe = await asyncio.to_thread(
                     lambda: state.model_registry.save_probe(snapshot, latency_ms=latency_ms, previous_snapshot=previous)
                 )
+                if not ok:
+                    _LIVE_FAILURE_PROBE_AT[provider] = snapshot.fetched_at
             except Exception as exc:
                 registry_error = str(exc)
         if probe is None:

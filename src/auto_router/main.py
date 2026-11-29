@@ -40,7 +40,11 @@ from auto_router.models import ExecutionPlan, Priority, ProviderCandidate, Provi
 from auto_router.policy import PolicyEngine
 from auto_router.providers import AgentGatewayProviderAdapter, ProviderError, ProviderStreamResponse, build_provider
 from auto_router.gateway import build_agentgateway_status
-from auto_router.live_model_routes import merge_discovered_lmstudio_providers, refresh_provider_models
+from auto_router.live_model_routes import (
+    background_probeable_providers,
+    merge_discovered_lmstudio_providers,
+    refresh_provider_models,
+)
 from auto_router.memory_client import MemoryClient
 from auto_router.memory_store import MemoryStore
 from auto_router.ops_dashboard_routes import build_swarm_state_summary, _context_route_signal_summary, _fleet_dispatcher_stats, _fleet_loadout_report, _workflow_contract_summary
@@ -162,7 +166,7 @@ async def refresh_tailnet_provider_task() -> None:
 
 
 async def refresh_live_models_task() -> None:
-    """Continuously poll every LM Studio provider's /v1/models endpoint (every few
+    """Continuously poll every local runtime's /v1/models endpoint (every few
     seconds) and fold the live model list straight into the routing context. This
     is what keeps each node's advertised models current in real time -- e.g. when a
     node swaps its loaded model (3B -> a medium/large model) the new model is added
@@ -174,7 +178,10 @@ async def refresh_live_models_task() -> None:
         await asyncio.sleep(interval)
         try:
             await merge_discovered_lmstudio_providers(state)
-            providers = [p for p in state.providers.enabled() if p.type == "lmstudio"]
+            # Local OpenAI-compatible NPU lanes (e.g. fastflowlm-x1-npu) need the
+            # same liveness evidence as LM Studio nodes; otherwise a dead endpoint
+            # stays routable until request failures trip a circuit.
+            providers = background_probeable_providers(state.providers.enabled())
             if not providers:
                 continue
             await refresh_provider_models(state, providers)
