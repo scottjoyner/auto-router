@@ -353,6 +353,24 @@ class ProviderRegistryDriftTests(unittest.TestCase):
                 self.assertEqual(as_of(), datetime.date.today())
                 self.assertGreater(as_of(), datetime.date(2026, 10, 4))
 
+    def test_as_of_env_overrides_injected_as_of(self):
+        """AUTO_ROUTER_WAIVER_AS_OF wins over a directly injected AS_OF.
+
+        The deadline-injection test isolates the env clock precisely because
+        this precedence holds: a stale env value left in CI would otherwise
+        override the date patched into AS_OF and make that test lie. Pin the
+        precedence with injected state only - no files, no live router. The
+        padded value also pins that the env string is stripped before parsing.
+        """
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ["AUTO_ROUTER_WAIVER_AS_OF"] = "2026-12-15"
+            with mock.patch(__name__ + ".AS_OF", datetime.date(2026, 1, 1)):
+                self.assertEqual(as_of(), datetime.date(2026, 12, 15))
+
+            os.environ["AUTO_ROUTER_WAIVER_AS_OF"] = "  2026-12-16  "
+            with mock.patch(__name__ + ".AS_OF", datetime.date(2026, 1, 1)):
+                self.assertEqual(as_of(), datetime.date(2026, 12, 16))
+
     def test_accepted_drift_does_not_hide_unknown_drift(self):
         """Every waiver must correspond to real drift, or it rots into fiction.
 
