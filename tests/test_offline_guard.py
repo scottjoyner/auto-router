@@ -5,6 +5,7 @@ import pytest
 from auto_router.offline_guard import (
     enforce_strict_offline_provider_config,
     host_is_offline_allowed,
+    strict_offline_enabled,
     validate_offline_provider_config,
 )
 
@@ -140,4 +141,54 @@ providers:
     enforce_strict_offline_provider_config(
         path,
         env={"AUTO_ROUTER_STRICT_OFFLINE": "false"},
+    )
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, True),       # key absent: fail closed, gate stays on
+        ("", False),        # present-but-empty is not the absent default
+        ("true", True),
+        (" TRUE ", True),   # case and surrounding whitespace normalized
+        ("1", True),
+        ("yes", True),
+        ("on", True),
+        ("false", False),
+        (" FALSE ", False),
+        ("0", False),
+        ("no", False),
+        ("off", False),
+        ("ture", False),    # unrecognized token silently disables the gate
+    ],
+)
+def test_strict_offline_gate_normalization(value: str | None, expected: bool) -> None:
+    env = {} if value is None else {"AUTO_ROUTER_STRICT_OFFLINE": value}
+
+    assert strict_offline_enabled(env) is expected
+
+
+def test_gate_normalization_controls_enforcement_not_just_literal_false(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+providers:
+  - name: cloud
+    type: openai_compatible
+    enabled: true
+    base_url: https://example.com/v1
+    quota_class: brokered_free
+""",
+    )
+
+    # An unusual-but-recognized truthy token still enforces strict offline.
+    with pytest.raises(RuntimeError, match="strict offline provider validation failed"):
+        enforce_strict_offline_provider_config(
+            path,
+            env={"AUTO_ROUTER_STRICT_OFFLINE": " YES "},
+        )
+    # A typo is treated as a disable: the gate is off, so enforcement is skipped.
+    enforce_strict_offline_provider_config(
+        path,
+        env={"AUTO_ROUTER_STRICT_OFFLINE": "ture"},
     )
