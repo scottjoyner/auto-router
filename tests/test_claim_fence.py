@@ -6,7 +6,11 @@ from types import SimpleNamespace
 import pytest
 
 from auto_router import claim_fence
-from auto_router.claim_fence import ExecutorClaimFenceError, assert_executor_claim_current
+from auto_router.claim_fence import (
+    ExecutorClaimFenceError,
+    _executor_metadata,
+    assert_executor_claim_current,
+)
 
 
 class _Projection:
@@ -164,3 +168,47 @@ async def test_forged_service_metadata_denied_even_with_executor_claim():
 async def test_missing_executor_lineage_fails_closed():
     with pytest.raises(ExecutorClaimFenceError, match="lineage is missing"):
         await assert_executor_claim_current(_request(), _state())
+
+
+def test_executor_metadata_returns_lineage_mapping_verbatim():
+    """The helper selects the lineage mapping; it does not copy or reshape it."""
+
+    lineage = {
+        "task_id": "task-9",
+        "claim_id": "claim-9",
+        "agent_id": "hermes-r67",
+        "projection_generation": 9,
+        "nested": {"values": [1, 2]},
+    }
+    request = SimpleNamespace(metadata={"route": "chat_completions", "assistx_executor": lineage})
+
+    extracted = _executor_metadata(request)
+
+    assert extracted is lineage
+    assert extracted["nested"] == {"values": [1, 2]}
+    assert "route" not in extracted
+
+
+@pytest.mark.parametrize("metadata", [None, [], "assistx_executor", 7])
+def test_executor_metadata_fails_closed_on_non_mapping_request_metadata(metadata):
+    with pytest.raises(ExecutorClaimFenceError, match="lineage is missing"):
+        _executor_metadata(SimpleNamespace(metadata=metadata))
+
+
+def test_executor_metadata_fails_closed_without_metadata_attribute():
+    with pytest.raises(ExecutorClaimFenceError, match="lineage is missing"):
+        _executor_metadata(object())
+
+
+@pytest.mark.parametrize("lineage", [None, "claim-token", [], 7])
+def test_executor_metadata_fails_closed_on_non_mapping_lineage(lineage):
+    with pytest.raises(ExecutorClaimFenceError, match="lineage is missing"):
+        _executor_metadata(_request(assistx_executor=lineage))
+
+
+@pytest.mark.parametrize("service_value", [None, False, {}, ""])
+def test_executor_metadata_rejects_service_key_by_presence_not_value(service_value):
+    """Any 'assistx_service' key is untrusted, even a blank or falsy value."""
+
+    with pytest.raises(ExecutorClaimFenceError, match="untrusted service identity"):
+        _executor_metadata(_request(assistx_service=service_value))
