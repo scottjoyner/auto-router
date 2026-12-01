@@ -4,15 +4,17 @@ All controllers/generations using the same budget share one in-process counter.
 The caller must supply an independently authorized policy. Unknown nodes deny.
 No network, configuration mutation, or cross-process authority is implied.
 """
+
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from collections.abc import Mapping
+from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
-from auto_router.providers import ProviderError
 from auto_router.adaptive_capacity import ResourceObservation, resource_ceiling
+from auto_router.providers import ProviderError
 
 
 def _node_key(value: str | None) -> str:
@@ -64,12 +66,14 @@ class PhysicalNodeBudget:
         if cap <= 0:
             raise ProviderError(
                 f"physical-node admission unavailable for {key or 'unknown'}: {reason}",
-                status_code=503, retryable=True,
+                status_code=503,
+                retryable=True,
             )
         if self._active[key] >= cap:
             raise ProviderError(
                 f"physical-node capacity exhausted for {key}",
-                status_code=429, retryable=True,
+                status_code=429,
+                retryable=True,
             )
         self._active[key] += 1
         return key
@@ -79,16 +83,19 @@ class PhysicalNodeBudget:
             raise RuntimeError("physical-node budget release without reservation")
         self._active[key] -= 1
 
-    def snapshot(self) -> dict[str, dict[str, int]]:
-        result = {k: {"limit": cap, "active": self._active[k]}
-                  for k, cap in self.limits.items()}
+    def snapshot(self) -> dict[str, dict[str, int | str]]:
+        result: dict[str, dict[str, int | str]] = {
+            k: {"limit": cap, "active": self._active[k]} for k, cap in self.limits.items()
+        }
         if self._adaptive:
             for key, item in result.items():
                 item["effective_limit"], item["reason"] = self._effective(key)
         return result
 
 
-def load_physical_node_budget(path: str | None, *, adaptive: bool = False) -> PhysicalNodeBudget | None:
+def load_physical_node_budget(
+    path: str | None, *, adaptive: bool = False
+) -> PhysicalNodeBudget | None:
     """Read a local operator-owned ceiling; never confer projection authority."""
     if path is None:
         if adaptive:
@@ -97,16 +104,15 @@ def load_physical_node_budget(path: str | None, *, adaptive: bool = False) -> Ph
     if not path.strip():
         raise ValueError("physical-node budget path is empty")
 
-    def unique_pairs(pairs):
-        result = {}
+    def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
         for key, value in pairs:
             if key in result:
                 raise ValueError("duplicate physical-node policy key")
             result[key] = value
         return result
 
-    payload = json.loads(Path(path).read_text(encoding="utf-8"),
-                         object_pairs_hook=unique_pairs)
+    payload = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique_pairs)
     if not isinstance(payload, dict) or set(payload) != {"schema_version", "limits"}:
         raise ValueError("invalid physical-node policy document")
     if payload["schema_version"] != "1" or not isinstance(payload["limits"], dict):

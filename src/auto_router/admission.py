@@ -6,9 +6,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from auto_router.models import Priority, ProviderCandidate, ProviderConfig
-from auto_router.providers import ProviderError
 from auto_router.physical_node_budget import PhysicalNodeBudget
-
+from auto_router.providers import ProviderError
 
 _PRIORITY_RANK: dict[Priority, int] = {
     Priority.critical: 0,
@@ -60,8 +59,9 @@ class RuntimeAdmissionLease:
 
 
 class _NodeRuntimeLease(RuntimeAdmissionLease):
-    def __init__(self, runtime: RuntimeAdmissionLease,
-                 budget: PhysicalNodeBudget, key: str) -> None:
+    def __init__(
+        self, runtime: RuntimeAdmissionLease, budget: PhysicalNodeBudget, key: str
+    ) -> None:
         self._runtime = runtime
         self._budget = budget
         self._key = key
@@ -222,8 +222,9 @@ class _RuntimeGate:
 class RuntimeAdmissionController:
     """Per-physical-runtime admission control for the strict-offline entrypoint."""
 
-    def __init__(self, providers: Iterable[ProviderConfig], *,
-                 node_budget: PhysicalNodeBudget | None = None) -> None:
+    def __init__(
+        self, providers: Iterable[ProviderConfig], *, node_budget: PhysicalNodeBudget | None = None
+    ) -> None:
         self._node_budget = node_budget
         self._provider_nodes: dict[str, str | None] = {}
         self._gates: dict[str, _RuntimeGate] = {}
@@ -248,9 +249,7 @@ class RuntimeAdmissionController:
             )
             existing = self._gates.get(runtime_id)
             if existing is not None and existing.config != config:
-                raise RuntimeError(
-                    f"conflicting admission configuration for runtime {runtime_id}"
-                )
+                raise RuntimeError(f"conflicting admission configuration for runtime {runtime_id}")
             self._gates.setdefault(runtime_id, _RuntimeGate(config))
             self._provider_runtime_keys[provider.name] = runtime_id
 
@@ -263,9 +262,7 @@ class RuntimeAdmissionController:
         for gate in previous._gates.values():
             gate.retired = True
         for runtime_id, gates in previous._retired_gates.items():
-            self._retired_gates[runtime_id] = [
-                gate for gate in gates if gate.active or gate.queued
-            ]
+            self._retired_gates[runtime_id] = [gate for gate in gates if gate.active or gate.queued]
         for runtime_id, gate in previous._gates.items():
             if gate.active or gate.queued:
                 self._retired_gates.setdefault(runtime_id, []).append(gate)
@@ -307,7 +304,7 @@ class RuntimeAdmissionController:
             raise
         return _NodeRuntimeLease(runtime, self._node_budget, key)
 
-    def physical_node_snapshot(self) -> dict[str, dict[str, int]]:
+    def physical_node_snapshot(self) -> dict[str, dict[str, int | str]]:
         return self._node_budget.snapshot() if self._node_budget is not None else {}
 
     def snapshot(self) -> list[dict[str, Any]]:
