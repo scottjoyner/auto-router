@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from auto_router.access_paths import RuntimeAccessPathSelector
 from auto_router.admission import RuntimeAdmissionController
+from auto_router.physical_node_budget import PhysicalNodeBudget
 from auto_router.config import (
     ProviderRegistry,
     _project_live_models,
@@ -79,6 +80,7 @@ class RuntimeGeneration:
             "applied_at_ms": self.applied_at_ms,
             "providers": [provider.name for provider in self.providers.enabled()],
             "admission": self.admission.snapshot(),
+            "physical_node_budget": self.admission.physical_node_snapshot(),
             "access_paths": self.access_paths.snapshot(),
         }
 
@@ -302,8 +304,9 @@ def validate_projection_document(
 class RuntimeProjectionManager:
     """Validate and atomically replace the router's AssistX-approved runtime state."""
 
-    def __init__(self, state: Any) -> None:
+    def __init__(self, state: Any, *, node_budget: PhysicalNodeBudget | None = None) -> None:
         self.state = state
+        self._node_budget = node_budget
         self._lock = asyncio.Lock()
         self.current: RuntimeGeneration | None = None
         self.retired: list[RuntimeGeneration] = []
@@ -368,7 +371,7 @@ class RuntimeProjectionManager:
         registry = ProviderRegistry(
             providers=_apply_tool_use_capability_ceiling(document.providers)
         )
-        admission = RuntimeAdmissionController(registry.enabled())
+        admission = RuntimeAdmissionController(registry.enabled(), node_budget=self._node_budget)
         access_paths = RuntimeAccessPathSelector(
             registry.enabled(),
             cache_ttl_seconds=float(
@@ -451,7 +454,7 @@ class RuntimeProjectionManager:
 
     def _prune_retired(self) -> None:
         retained: list[RuntimeGeneration] = []
-        for generation in self.retired[-16:]:
+        for generation in self.retired:
             snapshots = generation.admission.snapshot()
             if any(
                 int(item.get("active") or 0) > 0

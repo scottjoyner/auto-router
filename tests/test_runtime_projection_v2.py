@@ -349,3 +349,67 @@ async def test_routing_metadata_change_requires_new_generation(monkeypatch):
     assert manager.current.generation == 2
     assert state.providers.enabled()[0].worker_mode == "observer_only"
     assert state.providers.enabled()[0].models[0].worker_mode == "observer_only"
+
+
+@pytest.mark.asyncio
+async def test_signed_projection_refresh_shares_physical_capacity(monkeypatch):
+    from auto_router.physical_node_budget import PhysicalNodeBudget
+    from auto_router.providers import ProviderError
+    private_key = Ed25519PrivateKey.generate()
+    configure_key(monkeypatch, private_key)
+    install_manager_fixtures(monkeypatch)
+    monkeypatch.setattr(legacy.time, "time", lambda: 1010.0)
+    state = SimpleNamespace(agents=SimpleNamespace(), policies=SimpleNamespace())
+    manager = RuntimeProjectionManager(state, node_budget=PhysicalNodeBudget({"xwing": 1}))
+    await manager.apply(sign_document(private_key))
+    a = state.providers.enabled()[0]
+    lease = await state.admission.acquire(ProviderCandidate(provider=a, model=a.models[0]))
+    changed = provider(slots=4)
+    changed.runtime_instance_id = "new-runtime-xwing"
+    await manager.apply(sign_document(private_key, generation=2, item=changed))
+    b = state.providers.enabled()[0]
+    with pytest.raises(ProviderError, match="physical-node capacity exhausted"):
+        await state.admission.acquire(ProviderCandidate(provider=b, model=b.models[0]))
+    assert manager.status()["current"]["physical_node_budget"]["xwing"] == {"limit": 1, "active": 1}
+    await lease.release()
+    await (await state.admission.acquire(ProviderCandidate(provider=b, model=b.models[0]))).release()
+    assert manager.status()["retired_generations"] == []
+
+
+@pytest.mark.asyncio
+async def test_valid_signature_does_not_override_nas_exclusion(monkeypatch):
+    from auto_router.physical_node_budget import PhysicalNodeBudget
+    from auto_router.providers import ProviderError
+    private_key = Ed25519PrivateKey.generate()
+    configure_key(monkeypatch, private_key)
+    install_manager_fixtures(monkeypatch)
+    monkeypatch.setattr(legacy.time, "time", lambda: 1010.0)
+    state = SimpleNamespace(agents=SimpleNamespace(), policies=SimpleNamespace())
+    manager = RuntimeProjectionManager(state, node_budget=PhysicalNodeBudget({"beelink": 0}))
+    item = provider()
+    item.node_id = "beelink"
+    await manager.apply(sign_document(private_key, item=item))
+    a = state.providers.enabled()[0]
+    with pytest.raises(ProviderError, match="physical-node admission unavailable"):
+        await state.admission.acquire(ProviderCandidate(provider=a, model=a.models[0]))
+    assert state.admission.snapshot()[0]["active"] == 0
+
+
+@pytest.mark.asyncio
+async def test_live_lease_remains_accounted_after_many_generations(monkeypatch):
+    from auto_router.physical_node_budget import PhysicalNodeBudget
+    private_key = Ed25519PrivateKey.generate()
+    configure_key(monkeypatch, private_key)
+    install_manager_fixtures(monkeypatch)
+    monkeypatch.setattr(legacy.time, "time", lambda: 1010.0)
+    state = SimpleNamespace(agents=SimpleNamespace(), policies=SimpleNamespace())
+    manager = RuntimeProjectionManager(state, node_budget=PhysicalNodeBudget({"xwing": 1}))
+    await manager.apply(sign_document(private_key))
+    a = state.providers.enabled()[0]
+    lease = await state.admission.acquire(ProviderCandidate(provider=a, model=a.models[0]))
+    for generation in range(2, 21):
+        await manager.apply(sign_document(private_key, generation=generation))
+    assert manager.status()["retired_generations"][0]["generation"] == 1
+    assert manager.status()["current"]["physical_node_budget"]["xwing"]["active"] == 1
+    await lease.release()
+    assert manager.status()["retired_generations"] == []
