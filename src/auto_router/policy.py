@@ -149,7 +149,8 @@ class PolicyEngine:
             if not self._provider_is_eligible(provider, request):
                 continue
             for model in provider.models:
-                if requested_model not in {model.alias, model.provider_model}:
+                composite_id = f"{provider.name}.{model.provider_model}"
+                if requested_model not in {model.alias, model.provider_model, composite_id}:
                     continue
                 required = self._required_capabilities_for_request(
                     request.required_capabilities, request

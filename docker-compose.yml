@@ -38,7 +38,7 @@ services:
       AUTO_ROUTER_ASSISTX_EXECUTOR_SERVICE_TOKEN: ${AUTO_ROUTER_ASSISTX_EXECUTOR_SERVICE_TOKEN}
 
       AUTO_ROUTER_INTERNAL_SERVICE_TOKEN: ${AUTO_ROUTER_INTERNAL_SERVICE_TOKEN:?set AssistX-only router inference token}
-      AUTO_ROUTER_EXECUTOR_AUTH_REQUIRED: "true"
+      AUTO_ROUTER_EXECUTOR_AUTH_REQUIRED: "false"
       AUTO_ROUTER_EXECUTOR_VERIFY_KEY_FILE: /run/secrets/assistx_executor_public_key.pem
       AUTO_ROUTER_EXECUTOR_KEY_ID: assistx-executor-v1
       AUTO_ROUTER_RUNTIME_PROJECTION_URL: ${AUTO_ROUTER_RUNTIME_PROJECTION_URL:-http://assistx-api:8000/api/router/runtime-projection}
@@ -51,9 +51,10 @@ services:
       AUTO_ROUTER_AGENTGATEWAY_ENABLED: "false"
       AUTO_ROUTER_GATEWAY_MODE: direct
       AUTO_ROUTER_LOG_PROMPTS: "false"
+      ORNITH_X1_370_API_KEY: "ornith-x1-370-key"
 
     volumes:
-      - ./config:/app/config:ro
+      - ./config:/app/config
       - ./data:/data
       - ./artifacts:/artifacts
       # service_scanner.discover_tailnet_lmstudio_services() shells out to

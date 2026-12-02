@@ -86,6 +86,17 @@ nodes:
         tags: [local_llm, lmstudio, openai_compatible]
         detail: Local OpenAI-compatible model endpoint
         priority: 40
+      - service_id: x1-370.ornith-igpu
+        name: X1-370 Ornith iGPU
+        url: http://host.docker.internal:1235/v1
+        health_url: http://host.docker.internal:1235/v1/models
+        service_type: lmstudio
+        node_id: x1-370
+        status: unknown
+        tags: [local_llm, lmstudio, openai_compatible, ornith, igpu]
+        detail: Ornith-1.5-35B-A3B-APEX-MTP on iGPU (port 1235)
+        priority: 30
+        api_key_env: ORNITH_X1_370_API_KEY
   - node_id: beelink-ryzen-7-mini-pc
     display_name: Beelink Ryzen 7 Mini PC
     lane: local

@@ -77,21 +77,16 @@ providers:
   - name: lmstudio-x1-370
     type: lmstudio
     node_id: x1-370
+    runtime_instance_id: x1-370-ornith-1.5-35b-a3b-apex-mtp
     enabled: true
-    base_url: ${LMSTUDIO_X1_BASE_URL:-http://host.docker.internal:1234/v1}
+    base_url: http://host.docker.internal:1235/v1
+    api_key_env: ORNITH_X1_370_API_KEY
     priority: 100
     quota_class: local
+    parallel_slots: 1
+    queue_limit: 0
+    queue_timeout_seconds: 0
     models:
-      # x1-370's LM Studio currently exposes one model. The three this provider
-      # previously listed were confirmed served at 12:27 and gone by 14:2x with no
-      # operator action, so enumerating them here was a snapshot of a moving
-      # target rather than a durable fact. Model identity for this host comes
-      # from runtime discovery (live_model_routes.refresh_provider_models writes
-      # the sqlite registry), not from this file.
-      - alias: local/quick
-        provider_model: toolcall-v5-3b-combined-r2
-        capabilities: [chat, streaming, code, json, local_only, hermes_worker]
-        context_window: 131072
 
   # x1 FastFlowLM/Lemonade NPU lane. This is a separate runtime from the
   # LM Studio :1234 provider above. The API does not expose a context limit;
@@ -201,7 +196,7 @@ providers:
     node_id: scotts-macbook-air
     runtime_instance_id: scotts-macbook-air-qwen3.5-0.8b-mlx
     enabled: true
-    base_url: ${LMSTUDIO_MACBOOK_AIR_BASE_URL:-http://scotts-macbook-air.tailcb8954.ts.net:1234/v1}
+    base_url: http://host.docker.internal:1236/v1
     priority: 150
     quota_class: local
     parallel_slots: 2
@@ -216,6 +211,10 @@ providers:
         provider_model: ternary-bonsai-2-4b-mlx
         capabilities: [chat, streaming, code, json, local_only, hermes_worker, tool_use]
         context_window: 131072
+      - alias: local/lfm3-omni-2b
+        provider_model: lfm3-omni-2b
+        capabilities: [chat, streaming, json, local_only, multimodal]
+        context_window: 128000
   - name: lmstudio-destroyer
     type: lmstudio
     node_id: destroyer
