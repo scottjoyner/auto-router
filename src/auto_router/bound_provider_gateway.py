@@ -19,6 +19,7 @@ import httpx
 
 from .attempt_broker import _unique_object
 from .bound_attempt_broker import BoundAttemptClient, BoundReceipt, PreparedProviderRequest
+from .bound_tool_proposals import ToolProposalPolicy, reject_unsolicited_tools
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
@@ -61,6 +62,9 @@ class DispatchIntent:
 class AuthorityLease(Protocol):
     async def assert_current(self, intent: DispatchIntent, target: ProviderTarget) -> None: ...
 
+    async def assert_tool_scope(self, intent: DispatchIntent, target: ProviderTarget,
+                                names: tuple[str, ...]) -> None: ...
+
 
 Authority = Callable[[DispatchIntent, ProviderTarget], AbstractAsyncContextManager[AuthorityLease]]
 
@@ -68,7 +72,8 @@ Authority = Callable[[DispatchIntent, ProviderTarget], AbstractAsyncContextManag
 class BoundProviderGateway:
     def __init__(self, *, target: ProviderTarget, consume_client: BoundAttemptClient,
                  authority: Authority, timeout_seconds: float = 60,
-                 transport: httpx.AsyncBaseTransport | None = None):
+                 transport: httpx.AsyncBaseTransport | None = None,
+                 tool_policy: ToolProposalPolicy | None = None):
         if not callable(authority) or not 0 < timeout_seconds <= 300:
             raise ValueError("independent_dispatch_authority_required")
         self._target = target
@@ -76,8 +81,9 @@ class BoundProviderGateway:
         self._authority = authority
         self._timeout = timeout_seconds
         self._transport = transport
+        self._tool_policy = tool_policy
 
-    def _validate(self, intent: DispatchIntent) -> None:
+    def _validate(self, intent: DispatchIntent) -> tuple[str, ...]:
         binding = intent.prepared.binding
         receipt = intent.reservation
         target = self._target
@@ -95,17 +101,35 @@ class BoundProviderGateway:
         if (payload.get("stream", False) is not False
                 or type(payload.get("max_tokens")) is not int
                 or payload["max_tokens"] != intent.output_tokens
-                or "max_completion_tokens" in payload or "tools" in payload
-                or "functions" in payload or "tool_choice" in payload):
+                or "max_completion_tokens" in payload or "functions" in payload
+                or "function_call" in payload):
             raise DispatchHold("unsupported_provider_request")
+        if "tools" in payload:
+            if self._tool_policy is None:
+                raise DispatchHold("unsupported_provider_request")
+            try:
+                return self._tool_policy.requested(payload)
+            except Exception:
+                raise DispatchHold("tool_request_not_approved") from None
+        if "tool_choice" in payload or "parallel_tool_calls" in payload:
+            raise DispatchHold("unsupported_provider_request")
+        return ()
+
+    async def _assert_authority(self, lease: AuthorityLease, intent: DispatchIntent,
+                                names: tuple[str, ...]) -> None:
+        await lease.assert_current(intent, self._target)
+        if names:
+            # The registry is not claim authority. A separate independently
+            # authenticated lease must confirm the claim's signed tool scope.
+            await lease.assert_tool_scope(intent, self._target, names)
 
     async def execute(self, intent: DispatchIntent) -> dict:
-        self._validate(intent)
+        names = self._validate(intent)
         # Authority is supplied only by the trusted deployment, not by request
         # metadata. It must be held across consumption and the network effect.
         try:
             async with asyncio.timeout(self._timeout), self._authority(intent, self._target) as lease:
-                await lease.assert_current(intent, self._target)
+                await self._assert_authority(lease, intent, names)
                 consumed = await self._consume.submit(
                     executor_token=intent.executor_token, request_id=intent.request_id,
                     model=intent.model, input_tokens=intent.input_tokens,
@@ -116,9 +140,14 @@ class BoundProviderGateway:
                         or consumed.attempt != intent.reservation.attempt
                         or consumed.dispatch_authorized is not False):
                     raise DispatchHold("consumption_receipt_mismatch")
-                await lease.assert_current(intent, self._target)
+                await self._assert_authority(lease, intent, names)
                 result = await self._send_exact(intent)
-                await lease.assert_current(intent, self._target)
+                if names and self._tool_policy is not None:
+                    payload = json.loads(intent.prepared.body, object_pairs_hook=_unique_object)
+                    self._tool_policy.validate_response(payload, result, names)
+                else:
+                    reject_unsolicited_tools(result)
+                await self._assert_authority(lease, intent, names)
                 return result
         except DispatchHold:
             raise

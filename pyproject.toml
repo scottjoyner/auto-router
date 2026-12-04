@@ -18,6 +18,7 @@ dependencies = [
   # Keep the deployed compatible API until the request middleware is qualified.
   "opentelemetry-api>=1.20.0,<1.46",
   "cryptography>=43.0.0,<46",
+  "jsonschema>=4.23,<5",
 ]
 
 [project.optional-dependencies]
