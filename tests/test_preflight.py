@@ -131,3 +131,38 @@ def test_preflight_warns_when_assistx_projection_falls_back() -> None:
     assert context_check["status"] == "warn"
     assert context_check["details"]["projection_status"] == "bootstrap_fallback"
     assert context_check["details"]["projection_degraded"] is True
+
+def test_preflight_does_not_claim_generation_or_execution_from_inventory() -> None:
+    report = build_preflight_report(_state(), Settings(log_prompts=False))
+    check = next(check for check in report["checks"] if check["name"] == "model_registry")
+    assert check["status"] == "pass"
+    assert check["details"]["evidence_scope"] == "catalog_inventory_only"
+    assert check["details"]["generation_verified"] is False
+    assert check["details"]["execution_authorized"] is False
+
+
+def test_preflight_warns_for_stale_or_failed_observations() -> None:
+    state = _state()
+    state.model_registry = SimpleNamespace(summary=lambda: {
+        "providers": 4, "ok": 3, "error": 1, "models": 5, "stale": 2,
+        "stale_providers": ["old-a", "old-b"], "error_providers": ["failed"],
+    })
+    report = build_preflight_report(state, Settings(log_prompts=False))
+    check = next(check for check in report["checks"] if check["name"] == "model_registry")
+    assert check["status"] == "warn"
+    assert check["details"]["stale_providers"] == ["old-a", "old-b"]
+    assert check["details"]["generation_verified"] is False
+
+
+def test_preflight_rejects_all_stale_or_failed_inventory() -> None:
+    for summary in (
+        {"providers": 2, "ok": 2, "error": 0, "models": 4, "stale": 2},
+        {"providers": 2, "ok": 0, "error": 2, "models": 4, "stale": 0},
+        {"providers": 2, "ok": 2, "error": 0, "models": 0, "stale": 0},
+    ):
+        state = _state()
+        state.model_registry = SimpleNamespace(summary=lambda: summary)
+        report = build_preflight_report(state, Settings(log_prompts=False))
+        assert report["status"] == "not_ready"
+        check = next(check for check in report["checks"] if check["name"] == "model_registry")
+        assert check["status"] == "fail"

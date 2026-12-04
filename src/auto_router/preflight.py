@@ -158,10 +158,24 @@ def _check_model_registry(state: Any) -> PreflightCheck:
     registry = getattr(state, "model_registry", None)
     if registry is None:
         return PreflightCheck("model_registry", "warn", "Model registry store is not initialized; use main_live app.", "warning")
-    summary = registry.summary()
+    summary = dict(registry.summary())
+    # Inventory observations are not completion receipts or execution authority.
+    summary["evidence_scope"] = "catalog_inventory_only"
+    summary["generation_verified"] = False
+    summary["execution_authorized"] = False
     if not summary.get("providers"):
-        return PreflightCheck("model_registry", "warn", "No durable model registry snapshots yet; refresh hosted models.", "warning", summary)
-    return PreflightCheck("model_registry", "pass", "Model registry has durable snapshots.", details=summary)
+        return PreflightCheck("model_registry", "warn", "No durable model registry snapshots yet; refresh model observations.", "warning", summary)
+    if not summary.get("ok") or not summary.get("models") or summary.get("stale") == summary.get("providers"):
+        return PreflightCheck(
+            "model_registry", "fail", "No usable fresh model inventory is established.", "critical", summary,
+        )
+    if summary.get("stale") or summary.get("error"):
+        return PreflightCheck(
+            "model_registry", "warn", "Model inventory contains stale or failed observations; advertised aliases require qualification.", "warning", summary,
+        )
+    return PreflightCheck(
+        "model_registry", "pass", "Model inventory snapshots are current; generation and execution authority are not established by this check.", details=summary,
+    )
 
 
 def _check_outbox(state: Any) -> PreflightCheck:
