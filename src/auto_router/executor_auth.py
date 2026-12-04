@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from collections.abc import Mapping
@@ -131,6 +132,32 @@ def decode_executor_token(token: str, *, now: int | None = None) -> dict[str, An
         if not str(claims.get(name) or "").strip():
             raise ExecutorAuthError(f"executor token is missing {name}")
     return claims
+
+
+def _assert_mobile_artifact_scope(payload: dict[str, Any], claims: dict[str, Any]) -> None:
+    """Mobile selection must be explicitly bound by the signed claim.
+
+    Caller metadata only narrows routing; it cannot supply missing authority.
+    Reject omission as well as substitution when the token is mobile-scoped.
+    """
+    metadata = payload.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    keys = ("assistx_mobile_model_handle", "assistx_artifact_fingerprint")
+    claim_key = "mobile_artifact_scope"
+    if claim_key not in claims and not any(k in metadata for k in keys):
+        return
+    bound = claims.get(claim_key)
+    if not isinstance(bound, dict) or set(bound) != {"model_handle", "artifact_fingerprint"}:
+        raise ExecutorAuthError("signed mobile artifact scope is required")
+    handle, fingerprint = bound["model_handle"], bound["artifact_fingerprint"]
+    if not isinstance(handle, str) or not re.fullmatch(r"model:v1:[0-9a-f]{32}", handle):
+        raise ExecutorAuthError("signed mobile model handle is invalid")
+    if not isinstance(fingerprint, str) or not fingerprint.strip() or len(fingerprint) > 256:
+        raise ExecutorAuthError("signed mobile artifact fingerprint is invalid")
+    if metadata.get(keys[0]) != handle or metadata.get(keys[1]) != fingerprint:
+        raise ExecutorAuthError("mobile artifact selection is outside the signed claim scope")
+    if payload.get("model") != "auto/local" or payload.get("local_only") is not True or payload.get("allow_cloud") is not False:
+        raise ExecutorAuthError("mobile artifact scope requires local-only inference")
 
 
 def _bearer(headers: list[tuple[bytes, bytes]]) -> str:
@@ -262,6 +289,7 @@ class ExecutorInferenceAuthMiddleware:
 
             claims = decode_executor_token(bearer)
             owner = bound_principal(scope, claims)
+            _assert_mobile_artifact_scope(payload, claims)
             model = str(payload.get("model") or "").strip()
             allowed_models = {str(item) for item in claims.get("allowed_model_aliases") or []}
             if not model or model not in allowed_models:
