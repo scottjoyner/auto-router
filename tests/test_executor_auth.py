@@ -360,3 +360,26 @@ async def test_strict_owner_wrong_principal_still_denied_before_global_hold(
     )
     assert sent[0]["status"] == 401
     assert not forwarded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["valid", "unsigned", "changed_handle", "changed_artifact", "omitted", "cloud", "wrong_model", "invalid_scope"])
+async def test_mobile_artifact_must_match_signed_claim(signing_key, monkeypatch, case):
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "false")
+    handle = "model:v1:" + "a" * 32
+    fingerprint = "sha256:chosen"
+    scope = {"model_handle": handle, "artifact_fingerprint": fingerprint}
+    payload = {"model": "auto/local", "messages": [{"role": "user", "content": "hello"}],
+               "max_tokens": 32, "local_only": True, "allow_cloud": False,
+               "metadata": {"assistx_mobile_model_handle": handle, "assistx_artifact_fingerprint": fingerprint}}
+    claims = {"allowed_model_aliases": ["auto/local", "auto/code"], "mobile_artifact_scope": scope}
+    if case == "unsigned": claims.pop("mobile_artifact_scope")
+    if case == "changed_handle": payload["metadata"]["assistx_mobile_model_handle"] = "model:v1:" + "b" * 32
+    if case == "changed_artifact": payload["metadata"]["assistx_artifact_fingerprint"] = "sha256:other"
+    if case == "omitted": payload.pop("metadata")
+    if case == "cloud": payload["allow_cloud"] = True
+    if case == "wrong_model": payload["model"] = "auto/code"
+    if case == "invalid_scope": claims["mobile_artifact_scope"] = {"model_handle": handle}
+    sent, captured = await _invoke(ExecutorInferenceAuthMiddleware, _token(signing_key, **claims), payload)
+    assert sent[0]["status"] == (204 if case == "valid" else 401)
+    assert bool(captured) == (case == "valid")
