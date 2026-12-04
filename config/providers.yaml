@@ -86,7 +86,7 @@ providers:
     parallel_slots: 1
     queue_limit: 0
     queue_timeout_seconds: 0
-    models:
+    models: []
 
   # x1 FastFlowLM/Lemonade NPU lane. This is a separate runtime from the
   # LM Studio :1234 provider above. The API does not expose a context limit;
