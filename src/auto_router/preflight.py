@@ -83,8 +83,14 @@ def _check_provider_registry(state: Any) -> PreflightCheck:
     providers = getattr(state, "providers", None)
     enabled = providers.enabled() if providers and hasattr(providers, "enabled") else []
     if not enabled:
-        return PreflightCheck("providers", "fail", "No enabled providers are configured.", "critical")
-    local = [provider.name for provider in enabled if provider.type == "lmstudio" or provider.quota_class == "local"]
+        return PreflightCheck(
+            "providers", "fail", "No enabled providers are configured.", "critical"
+        )
+    local = [
+        provider.name
+        for provider in enabled
+        if provider.type == "lmstudio" or provider.quota_class == "local"
+    ]
     hosted = [provider.name for provider in enabled if provider.name not in local]
     status = "pass" if local else "warn"
     message = "Enabled providers found."
@@ -112,7 +118,12 @@ def _check_policy_registry(state: Any) -> PreflightCheck:
             "warning",
             {"missing": missing, "profiles": sorted(profiles.keys())},
         )
-    return PreflightCheck("policies", "pass", "Recommended policy profiles are present.", details={"profiles": sorted(profiles.keys())})
+    return PreflightCheck(
+        "policies",
+        "pass",
+        "Recommended policy profiles are present.",
+        details={"profiles": sorted(profiles.keys())},
+    )
 
 
 def _check_context_projection(state: Any, settings: Settings) -> PreflightCheck:
@@ -154,35 +165,70 @@ def _check_service_registry(state: Any) -> PreflightCheck:
     context = getattr(state, "context", None)
     services = context.all_services() if context and hasattr(context, "all_services") else []
     if not services:
-        return PreflightCheck("services", "warn", "No services are registered for the launchpad/scanner.", "warning")
+        return PreflightCheck(
+            "services", "warn", "No services are registered for the launchpad/scanner.", "warning"
+        )
     statuses: dict[str, int] = {}
     for service in services:
         status = getattr(service.status, "value", str(service.status))
         statuses[status] = statuses.get(status, 0) + 1
-    return PreflightCheck("services", "pass", "Service registry is populated.", details={"total": len(services), "statuses": statuses})
+    return PreflightCheck(
+        "services",
+        "pass",
+        "Service registry is populated.",
+        details={"total": len(services), "statuses": statuses},
+    )
 
 
 def _check_model_registry(state: Any) -> PreflightCheck:
     registry = getattr(state, "model_registry", None)
     if registry is None:
-        return PreflightCheck("model_registry", "warn", "Model registry store is not initialized; use main_live app.", "warning")
+        return PreflightCheck(
+            "model_registry",
+            "warn",
+            "Model registry store is not initialized; use main_live app.",
+            "warning",
+        )
     summary = dict(registry.summary())
     # Inventory observations are not completion receipts or execution authority.
     summary["evidence_scope"] = "catalog_inventory_only"
     summary["generation_verified"] = False
     summary["execution_authorized"] = False
     if not summary.get("providers"):
-        return PreflightCheck("model_registry", "warn", "No durable model registry snapshots yet; refresh model observations.", "warning", summary)
-    if not summary.get("ok") or not summary.get("models") or summary.get("stale") == summary.get("providers"):
         return PreflightCheck(
-            "model_registry", "fail", "No usable fresh model inventory is established.", "critical", summary,
+            "model_registry",
+            "warn",
+            "No durable model registry snapshots yet; refresh model observations.",
+            "warning",
+            summary,
+        )
+    if (
+        not summary.get("ok")
+        or not summary.get("models")
+        or summary.get("stale") == summary.get("providers")
+    ):
+        return PreflightCheck(
+            "model_registry",
+            "fail",
+            "No usable fresh model inventory is established.",
+            "critical",
+            summary,
         )
     if summary.get("stale") or summary.get("error"):
         return PreflightCheck(
-            "model_registry", "warn", "Model inventory contains stale or failed observations; advertised aliases require qualification.", "warning", summary,
+            "model_registry",
+            "warn",
+            "Model inventory contains stale or failed observations; "
+            "advertised aliases require qualification.",
+            "warning",
+            summary,
         )
     return PreflightCheck(
-        "model_registry", "pass", "Model inventory snapshots are current; generation and execution authority are not established by this check.", details=summary,
+        "model_registry",
+        "pass",
+        "Model inventory snapshots are current; generation and execution "
+        "authority are not established by this check.",
+        details=summary,
     )
 
 
@@ -230,7 +276,10 @@ def _verification_key_status(prefix: str) -> dict[str, Any]:
 def _check_inference_verification_keys() -> PreflightCheck:
     configured = bool(os.getenv("AUTO_ROUTER_RUNTIME_PROJECTION_URL", "").strip())
     auth_required = os.getenv("AUTO_ROUTER_EXECUTOR_AUTH_REQUIRED", "true").strip().lower() in {
-        "1", "true", "yes", "on",
+        "1",
+        "true",
+        "yes",
+        "on",
     }
     executor = _verification_key_status("AUTO_ROUTER_EXECUTOR_VERIFY_KEY")
     projection = _verification_key_status("AUTO_ROUTER_RUNTIME_PROJECTION_VERIFY_KEY")
@@ -243,14 +292,34 @@ def _check_inference_verification_keys() -> PreflightCheck:
         "execution_authorized": False,
     }
     if not auth_required:
-        return PreflightCheck("inference_verification_keys", "fail", "Executor authentication must not be disabled.", "critical", details)
+        return PreflightCheck(
+            "inference_verification_keys",
+            "fail",
+            "Executor authentication must not be disabled.",
+            "critical",
+            details,
+        )
     if not configured:
-        return PreflightCheck("inference_verification_keys", "warn", "Signed runtime projection is not configured.", "warning", details)
+        return PreflightCheck(
+            "inference_verification_keys",
+            "warn",
+            "Signed runtime projection is not configured.",
+            "warning",
+            details,
+        )
     if executor["status"] != "valid" or projection["status"] != "valid":
-        return PreflightCheck("inference_verification_keys", "fail", "Required Ed25519 verification keys are unavailable or invalid.", "critical", details)
+        return PreflightCheck(
+            "inference_verification_keys",
+            "fail",
+            "Required Ed25519 verification keys are unavailable or invalid.",
+            "critical",
+            details,
+        )
     return PreflightCheck(
-        "inference_verification_keys", "pass",
-        "Verification keys parse as Ed25519; signer custody, projection freshness and execution authority still require independent evidence.",
+        "inference_verification_keys",
+        "pass",
+        "Verification keys parse as Ed25519; signer custody, projection freshness "
+        "and execution authority still require independent evidence.",
         details=details,
     )
 
@@ -258,13 +327,17 @@ def _check_inference_verification_keys() -> PreflightCheck:
 def _check_outbox(state: Any) -> PreflightCheck:
     outbox = getattr(state, "event_outbox", None)
     if outbox is None:
-        return PreflightCheck("outbox", "warn", "Event outbox is not initialized; use main_live app.", "warning")
+        return PreflightCheck(
+            "outbox", "warn", "Event outbox is not initialized; use main_live app.", "warning"
+        )
     summary = outbox.summary()
     status = "warn" if summary.get("dead_letter", 0) else "pass"
     message = "Outbox is available."
     if status == "warn":
         message = "Outbox has dead-letter events that need operator review."
-    return PreflightCheck("outbox", status, message, "warning" if status == "warn" else "info", summary)
+    return PreflightCheck(
+        "outbox", status, message, "warning" if status == "warn" else "info", summary
+    )
 
 
 def _check_memory(state: Any, settings: Settings) -> PreflightCheck:
@@ -322,13 +395,17 @@ def _check_assistx(settings: Settings) -> PreflightCheck:
 def _check_cli_discovery(state: Any) -> PreflightCheck:
     results = getattr(state, "cli_discovery", []) or []
     if not results:
-        return PreflightCheck("agent_clis", "warn", "Agent CLI discovery has not been run yet.", "warning")
+        return PreflightCheck(
+            "agent_clis", "warn", "Agent CLI discovery has not been run yet.", "warning"
+        )
     runnable = [item.get("name") for item in results if item.get("runnable")]
     status = "pass" if runnable else "warn"
     return PreflightCheck(
         "agent_clis",
         status,
-        "Agent CLI discovery has runnable tools." if runnable else "Agent CLI discovery ran, but no tools are runnable.",
+        "Agent CLI discovery has runnable tools."
+        if runnable
+        else "Agent CLI discovery ran, but no tools are runnable.",
         "warning" if status == "warn" else "info",
         {"runnable": runnable, "total": len(results)},
     )
@@ -342,8 +419,13 @@ def _check_dry_run_posture(state: Any) -> PreflightCheck:
         return PreflightCheck(
             "agent_execution_posture",
             "warn",
-            "Some agent workers are enabled; confirm write/commit/push policy before production use.",
+            "Some agent workers are enabled; confirm write/commit/push "
+            "policy before production use.",
             "warning",
             {"enabled_workers": enabled_workers},
         )
-    return PreflightCheck("agent_execution_posture", "pass", "Agent workers are disabled by default; dry-run posture preserved.")
+    return PreflightCheck(
+        "agent_execution_posture",
+        "pass",
+        "Agent workers are disabled by default; dry-run posture preserved.",
+    )

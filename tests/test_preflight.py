@@ -67,7 +67,11 @@ def _state() -> SimpleNamespace:
             source="assistx",
             providers=[],
             nodes=[],
-            services=[ContextService(service_id="router", name="Router", url="http://localhost:8088", status="online")],
+            services=[
+                ContextService(
+                    service_id="router", name="Router", url="http://localhost:8088", status="online"
+                )
+            ],
         ),
         model_registry=ModelRegistry(),
         event_outbox=EmptyOutbox(),
@@ -132,6 +136,7 @@ def test_preflight_warns_when_assistx_projection_falls_back() -> None:
     assert context_check["details"]["projection_status"] == "bootstrap_fallback"
     assert context_check["details"]["projection_degraded"] is True
 
+
 def test_preflight_does_not_claim_generation_or_execution_from_inventory() -> None:
     report = build_preflight_report(_state(), Settings(log_prompts=False))
     check = next(check for check in report["checks"] if check["name"] == "model_registry")
@@ -143,10 +148,17 @@ def test_preflight_does_not_claim_generation_or_execution_from_inventory() -> No
 
 def test_preflight_warns_for_stale_or_failed_observations() -> None:
     state = _state()
-    state.model_registry = SimpleNamespace(summary=lambda: {
-        "providers": 4, "ok": 3, "error": 1, "models": 5, "stale": 2,
-        "stale_providers": ["old-a", "old-b"], "error_providers": ["failed"],
-    })
+    state.model_registry = SimpleNamespace(
+        summary=lambda: {
+            "providers": 4,
+            "ok": 3,
+            "error": 1,
+            "models": 5,
+            "stale": 2,
+            "stale_providers": ["old-a", "old-b"],
+            "error_providers": ["failed"],
+        }
+    )
     report = build_preflight_report(state, Settings(log_prompts=False))
     check = next(check for check in report["checks"] if check["name"] == "model_registry")
     assert check["status"] == "warn"
@@ -161,7 +173,7 @@ def test_preflight_rejects_all_stale_or_failed_inventory() -> None:
         {"providers": 2, "ok": 2, "error": 0, "models": 0, "stale": 0},
     ):
         state = _state()
-        state.model_registry = SimpleNamespace(summary=lambda: summary)
+        state.model_registry = SimpleNamespace(summary=lambda summary=summary: summary)
         report = build_preflight_report(state, Settings(log_prompts=False))
         assert report["status"] == "not_ready"
         check = next(check for check in report["checks"] if check["name"] == "model_registry")
@@ -169,7 +181,9 @@ def test_preflight_rejects_all_stale_or_failed_inventory() -> None:
 
 
 def _key_check(report):
-    return next(check for check in report["checks"] if check["name"] == "inference_verification_keys")
+    return next(
+        check for check in report["checks"] if check["name"] == "inference_verification_keys"
+    )
 
 
 def test_preflight_refuses_disabled_executor_auth(monkeypatch):
@@ -197,14 +211,21 @@ def test_preflight_accepts_only_public_ed25519_key_evidence(monkeypatch, tmp_pat
 
     key = Ed25519PrivateKey.generate().public_key()
     path = tmp_path / "public.pem"
-    path.write_bytes(key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    path.write_bytes(
+        key.public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
     monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_AUTH_REQUIRED", "true")
     monkeypatch.setenv("AUTO_ROUTER_RUNTIME_PROJECTION_URL", "http://example.invalid/projection")
     monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_VERIFY_KEY_FILE", str(path))
     monkeypatch.setenv("AUTO_ROUTER_RUNTIME_PROJECTION_VERIFY_KEY_FILE", str(path))
     check = _key_check(build_preflight_report(_state(), Settings(log_prompts=False)))
     assert check["status"] == "pass"
-    assert check["details"]["executor_key"]["public_sha256"] == check["details"]["projection_key"]["public_sha256"]
+    assert (
+        check["details"]["executor_key"]["public_sha256"]
+        == check["details"]["projection_key"]["public_sha256"]
+    )
     assert check["details"]["signer_custody_verified"] is False
     assert check["details"]["execution_authorized"] is False
     assert str(path) not in str(check)
