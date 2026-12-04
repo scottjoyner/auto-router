@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import os
+import stat
 from dataclasses import dataclass
 from typing import Any
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from auto_router.settings import Settings
 
@@ -32,6 +39,7 @@ def build_preflight_report(state: Any, settings: Settings) -> dict[str, Any]:
         _check_context_projection(state, settings),
         _check_service_registry(state),
         _check_model_registry(state),
+        _check_inference_verification_keys(),
         _check_outbox(state),
         _check_memory(state, settings),
         _check_assistx(settings),
@@ -175,6 +183,75 @@ def _check_model_registry(state: Any) -> PreflightCheck:
         )
     return PreflightCheck(
         "model_registry", "pass", "Model inventory snapshots are current; generation and execution authority are not established by this check.", details=summary,
+    )
+
+
+def _verification_key_status(prefix: str) -> dict[str, Any]:
+    """Read only bounded regular public-key files; never report key bytes or paths."""
+    path = os.getenv(prefix + "_FILE", "").strip()
+    if path:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 16384:
+                    return {"status": "invalid_file"}
+                with os.fdopen(os.dup(fd), "rb") as handle:
+                    raw = handle.read(16385)
+            finally:
+                os.close(fd)
+        except OSError:
+            return {"status": "unreadable_file"}
+        source = "file"
+    else:
+        raw = os.getenv(prefix + "_PEM", "").replace("\\n", "\n").encode("utf-8")
+        source = "inline"
+    if not raw:
+        return {"status": "missing"}
+    if len(raw) > 16384:
+        return {"status": "invalid_size"}
+    try:
+        try:
+            key = serialization.load_pem_public_key(raw)
+        except ValueError:
+            key = Ed25519PublicKey.from_public_bytes(
+                base64.urlsafe_b64decode(raw + b"=" * (-len(raw) % 4)),
+            )
+        if not isinstance(key, Ed25519PublicKey):
+            return {"status": "wrong_algorithm"}
+        fingerprint = hashlib.sha256(
+            key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw),
+        ).hexdigest()
+    except Exception:
+        return {"status": "invalid_key"}
+    return {"status": "valid", "source": source, "public_sha256": fingerprint}
+
+
+def _check_inference_verification_keys() -> PreflightCheck:
+    configured = bool(os.getenv("AUTO_ROUTER_RUNTIME_PROJECTION_URL", "").strip())
+    auth_required = os.getenv("AUTO_ROUTER_EXECUTOR_AUTH_REQUIRED", "true").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    executor = _verification_key_status("AUTO_ROUTER_EXECUTOR_VERIFY_KEY")
+    projection = _verification_key_status("AUTO_ROUTER_RUNTIME_PROJECTION_VERIFY_KEY")
+    details = {
+        "executor_auth_required": auth_required,
+        "runtime_projection_configured": configured,
+        "executor_key": executor,
+        "projection_key": projection,
+        "signer_custody_verified": False,
+        "execution_authorized": False,
+    }
+    if not auth_required:
+        return PreflightCheck("inference_verification_keys", "fail", "Executor authentication must not be disabled.", "critical", details)
+    if not configured:
+        return PreflightCheck("inference_verification_keys", "warn", "Signed runtime projection is not configured.", "warning", details)
+    if executor["status"] != "valid" or projection["status"] != "valid":
+        return PreflightCheck("inference_verification_keys", "fail", "Required Ed25519 verification keys are unavailable or invalid.", "critical", details)
+    return PreflightCheck(
+        "inference_verification_keys", "pass",
+        "Verification keys parse as Ed25519; signer custody, projection freshness and execution authority still require independent evidence.",
+        details=details,
     )
 
 
