@@ -363,15 +363,18 @@ async def test_strict_owner_wrong_principal_still_denied_before_global_hold(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["valid", "unsigned", "changed_handle", "changed_artifact", "omitted", "cloud", "wrong_model", "invalid_scope"])
+@pytest.mark.parametrize("case", ["valid", "unsigned", "changed_handle", "changed_artifact", "omitted", "cloud", "wrong_model", "invalid_scope", "changed_prompt", "changed_budget", "changed_stream", "changed_temperature", "changed_request_id", "extra_control", "extra_metadata", "invalid_number"])
 async def test_mobile_artifact_must_match_signed_claim(signing_key, monkeypatch, case):
     monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "false")
     handle = "model:v1:" + "a" * 32
     fingerprint = "sha256:chosen"
-    scope = {"model_handle": handle, "artifact_fingerprint": fingerprint}
+    from auto_router.mobile_request_digest import mobile_request_digest
     payload = {"model": "auto/local", "messages": [{"role": "user", "content": "hello"}],
-               "max_tokens": 32, "local_only": True, "allow_cloud": False,
-               "metadata": {"assistx_mobile_model_handle": handle, "assistx_artifact_fingerprint": fingerprint}}
+               "max_tokens": 32, "temperature": 0.2, "stream": False, "local_only": True, "allow_cloud": False,
+               "metadata": {"assistx_mobile_model_handle": handle, "assistx_artifact_fingerprint": fingerprint,
+                            "assistx_source": True, "privacy": "local_only", "local_only": True,
+                            "assistx_mobile_request_id": "kmr:" + "b"*32}}
+    scope = {"model_handle": handle, "artifact_fingerprint": fingerprint, "request_sha256": mobile_request_digest(payload)}
     claims = {"allowed_model_aliases": ["auto/local", "auto/code"], "mobile_artifact_scope": scope}
     if case == "unsigned": claims.pop("mobile_artifact_scope")
     if case == "changed_handle": payload["metadata"]["assistx_mobile_model_handle"] = "model:v1:" + "b" * 32
@@ -380,6 +383,14 @@ async def test_mobile_artifact_must_match_signed_claim(signing_key, monkeypatch,
     if case == "cloud": payload["allow_cloud"] = True
     if case == "wrong_model": payload["model"] = "auto/code"
     if case == "invalid_scope": claims["mobile_artifact_scope"] = {"model_handle": handle}
+    if case == "changed_prompt": payload["messages"][0]["content"] = "other"
+    if case == "changed_budget": payload["max_tokens"] = 64
+    if case == "changed_stream": payload["stream"] = True
+    if case == "changed_temperature": payload["temperature"] = 0.9
+    if case == "changed_request_id": payload["metadata"]["assistx_mobile_request_id"] = "kmr:" + "c"*32
+    if case == "extra_control": payload["tools"] = []
+    if case == "extra_metadata": payload["metadata"]["task_id"] = "other"
+    if case == "invalid_number": payload["temperature"] = float("nan")
     sent, captured = await _invoke(ExecutorInferenceAuthMiddleware, _token(signing_key, **claims), payload)
     assert sent[0]["status"] == (204 if case == "valid" else 401)
     assert bool(captured) == (case == "valid")

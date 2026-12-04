@@ -147,7 +147,7 @@ def _assert_mobile_artifact_scope(payload: dict[str, Any], claims: dict[str, Any
     if claim_key not in claims and not any(k in metadata for k in keys):
         return
     bound = claims.get(claim_key)
-    if not isinstance(bound, dict) or set(bound) != {"model_handle", "artifact_fingerprint"}:
+    if not isinstance(bound, dict) or set(bound) != {"model_handle", "artifact_fingerprint", "request_sha256"}:
         raise ExecutorAuthError("signed mobile artifact scope is required")
     handle, fingerprint = bound["model_handle"], bound["artifact_fingerprint"]
     if not isinstance(handle, str) or not re.fullmatch(r"model:v1:[0-9a-f]{32}", handle):
@@ -158,6 +158,14 @@ def _assert_mobile_artifact_scope(payload: dict[str, Any], claims: dict[str, Any
         raise ExecutorAuthError("mobile artifact selection is outside the signed claim scope")
     if payload.get("model") != "auto/local" or payload.get("local_only") is not True or payload.get("allow_cloud") is not False:
         raise ExecutorAuthError("mobile artifact scope requires local-only inference")
+    from .mobile_request_digest import mobile_request_digest
+    expected = bound["request_sha256"]
+    try:
+        actual = mobile_request_digest(payload)
+    except (ValueError, TypeError, UnicodeError, OverflowError) as exc:
+        raise ExecutorAuthError("invalid mobile request identity") from exc
+    if not isinstance(expected, str) or not hmac.compare_digest(expected, actual):
+        raise ExecutorAuthError("mobile request differs from signed claim")
 
 
 def _bearer(headers: list[tuple[bytes, bytes]]) -> str:
@@ -290,6 +298,8 @@ class ExecutorInferenceAuthMiddleware:
             claims = decode_executor_token(bearer)
             owner = bound_principal(scope, claims)
             _assert_mobile_artifact_scope(payload, claims)
+            if "mobile_artifact_scope" in claims and scope.get("path") != "/v1/chat/completions":
+                raise ExecutorAuthError("mobile claim is restricted to chat completions")
             model = str(payload.get("model") or "").strip()
             allowed_models = {str(item) for item in claims.get("allowed_model_aliases") or []}
             if not model or model not in allowed_models:
