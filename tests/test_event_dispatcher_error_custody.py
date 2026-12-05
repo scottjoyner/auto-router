@@ -58,7 +58,7 @@ def make_outbox(tmp_path):
 
 
 @pytest.mark.parametrize("status,expected", [
-    (400, "dead_letter"), (401, "dead_letter"), (403, "dead_letter"),
+    (400, "dead_letter"), (401, "dead_letter"), (403, "dead_letter"), (409, "dead_letter"),
     (429, "retry"), (500, "retry"), (503, "retry"),
 ])
 def test_http_error_redacted_in_memory_and_persisted_outbox(
@@ -123,7 +123,7 @@ def test_transport_exception_redacted_and_attempt_cap_preserved(
     assert outbox.summary()["dead_letter"] == 1
 
 
-def test_idempotent_409_delivery_remains_unchanged(monkeypatch, tmp_path):
+def test_409_conflict_is_not_misreported_as_delivery(monkeypatch, tmp_path):
     outbox, _ = make_outbox(tmp_path)
 
     async def duplicate(self, url, json, **kwargs):
@@ -136,7 +136,9 @@ def test_idempotent_409_delivery_remains_unchanged(monkeypatch, tmp_path):
         Dispatcher(outbox, sink_url="http://synthetic.invalid/api/events")
         .dispatch_pending()
     )[0]
-    assert response.delivered is True
-    assert response.status == "delivered"
-    assert outbox.summary()["delivered"] == 1
-    assert outbox.recent(limit=1)[0]["last_error"] is None
+    assert response.delivered is False
+    assert response.status == "dead_letter"
+    assert response.status_code == 409
+    assert outbox.summary()["dead_letter"] == 1
+    assert outbox.summary()["delivered"] == 0
+    assert outbox.recent(limit=1)[0]["last_error"] == "AssistX returned HTTP 409"
