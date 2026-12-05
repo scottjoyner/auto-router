@@ -77,6 +77,8 @@ services:
       # key authorises both surfaces.
       - ${AUTO_ROUTER_PROJECTION_PUBLIC_KEY_FILE:?set the host path to the ed25519 public key}:/run/secrets/assistx_runtime_projection_public_key.pem:ro
       - ${AUTO_ROUTER_PROJECTION_PUBLIC_KEY_FILE:?set the host path to the ed25519 public key}:/run/secrets/assistx_executor_public_key.pem:ro
+      # Read-only, root-owned LM Studio provider credential; populated by the local token installer.
+      - ${ORNITH_X1_370_CREDENTIAL_DIR:-/home/scott/.config/assistx/router-secrets}:/run/provider-secrets:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
