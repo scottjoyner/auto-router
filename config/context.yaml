@@ -271,7 +271,7 @@ providers:
     can_use_free_api: false
     free_api_credits: null
     blocked: false
-    capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification, hermes_worker]
+    capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification]
     detail: Supervised RX480 LFM3 Omni 2B Q8; 8K context; one in-flight request; tool effects remain separately authorized
     services:
       - service_id: provider.llama-cpp-deathstar-omni-q8.api

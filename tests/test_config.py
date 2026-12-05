@@ -133,6 +133,47 @@ def test_deathstar_q8_has_best_policy_score_for_local_low_latency_requests() -> 
     q8 = next(c for c in plan.stages[0].candidates if c.provider.name == "llama-cpp-deathstar-omni-q8")
     assert q8.model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
     assert q8.score == min(c.score for c in plan.stages[0].candidates)
+    assert "tool_use" not in q8.model.capabilities
+    assert "hermes_worker" not in q8.model.capabilities
+
+
+def test_deathstar_q8_projection_is_fully_identified_and_private(monkeypatch) -> None:
+    import time
+    from auto_router.runtime_projection import (
+        projection_checksum,
+        projection_signature,
+        validate_projection_document,
+    )
+
+    monkeypatch.setenv("AUTO_ROUTER_STRICT_OFFLINE", "true")
+    monkeypatch.delenv("DEATHSTAR_LFM3_OMNI_Q8_BASE_URL", raising=False)
+    provider = next(
+        p for p in load_provider_registry(
+            Path(__file__).resolve().parents[1] / "config" / "providers.yaml"
+        ).providers
+        if p.name == "llama-cpp-deathstar-omni-q8"
+    )
+    now = 1_700_000_000_000
+    payload = {
+        "schema_version": "1",
+        "source": "assistx",
+        "generation": 1,
+        "revision": "deathstar-q8-runtime-identity-v1",
+        "generated_at_ms": now,
+        "expires_at_ms": now + 60_000,
+        "providers": [provider.model_dump(mode="json")],
+    }
+    secret = "deathstar-q8-projection-test"
+    payload["checksum"] = projection_checksum(payload)
+    payload["signature"] = projection_signature(
+        payload["generation"], payload["checksum"],
+        payload["generated_at_ms"], payload["expires_at_ms"], secret
+    )
+    document = validate_projection_document(payload, secret=secret, now_ms=now + 1)
+    assert document.providers[0].models[0].artifact_fingerprint.startswith("sha256:")
+    assert document.providers[0].models[0].quantization == "Q8_0"
+    assert document.providers[0].allow_code_execution is False
+    assert document.providers[0].allow_agent_runtime is False
 
 
 def test_load_policy_registry(tmp_path: Path) -> None:
