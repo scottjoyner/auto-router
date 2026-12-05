@@ -357,10 +357,9 @@ def test_project_live_models_refreshes_lookup_after_repeated_projection(tmp_path
     assert context.model_for("second-live-model") is not None
 
 
-def test_deathstar_lfm3_omni_q8_is_a_bounded_llama_cpp_provider(monkeypatch) -> None:
+def test_deathstar_lfm3_omni_q8_is_a_bounded_llama_cpp_provider() -> None:
     from auto_router.providers import OpenAICompatibleProvider, build_provider
 
-    monkeypatch.delenv("DEATHSTAR_LFM3_OMNI_Q8_BASE_URL", raising=False)
     config_path = Path(__file__).resolve().parents[1] / "config" / "providers.yaml"
     registry = load_provider_registry(config_path)
     provider = next(p for p in registry.providers if p.name == "llama-cpp-deathstar-omni-q8")
@@ -370,20 +369,24 @@ def test_deathstar_lfm3_omni_q8_is_a_bounded_llama_cpp_provider(monkeypatch) -> 
     assert provider.node_id == "deathstar"
     assert provider.runtime_instance_id == "deathstar-rx480-lfm3-omni-2b-q8-1236"
     assert provider.runtime_kind == "llama.cpp"
-    assert provider.runtime_version.startswith("0.7.0-dev")
+    assert provider.runtime_version == "0.7.0-dev (build 0, commit unknown)"
+    assert provider.headless is True
     assert provider.base_url == "http://100.78.106.121:1236/v1"
+    assert provider.access_urls == ["http://100.78.106.121:1236/v1"]
     assert provider.parallel_slots == 1
     assert provider.queue_limit == 0
     assert provider.queue_timeout_seconds == 0
     assert provider.allow_agent_runtime is False
     assert provider.allow_code_execution is False
     assert model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
+    assert model.model_instance_id == "deathstar-rx480-lfm3-omni-2b-q8-20261205"
+    assert model.artifact_fingerprint == "sha256:59118f661eaacb93d204723d76355b53347f0940b508c11412f6290fd49158d4"
+    assert model.quantization == "Q8_0"
     assert model.context_window == 8192
-    assert {"chat", "low_latency", "local_only"}.issubset(model.capabilities)
+    assert {"chat", "low_latency", "local_only", "classification"}.issubset(model.capabilities)
+    assert "tool_use" not in model.capabilities
+    assert "hermes_worker" not in model.capabilities
     assert isinstance(build_provider(provider), OpenAICompatibleProvider)
-
-    legacy = next(p for p in registry.providers if p.name == "lmstudio-deathstar")
-    assert legacy.enabled is False
 
 
 def test_deathstar_context_selects_q8_and_blocks_legacy_lmstudio() -> None:
@@ -422,3 +425,202 @@ def test_deathstar_q8_is_first_for_local_low_latency_requests() -> None:
     plan = engine.plan(request)
     assert plan.stages[0].candidates[0].provider.name == "llama-cpp-deathstar-omni-q8"
     assert plan.stages[0].candidates[0].model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
+
+def test_deathstar_q8_explicit_alias_routes_directly_to_the_verified_baseline() -> None:
+    from auto_router.config import load_agent_worker_registry, load_context_snapshot
+    from auto_router.models import RouterRequest
+    from auto_router.policy import PolicyEngine
+
+    root = Path(__file__).resolve().parents[1]
+    providers = load_provider_registry(root / "config" / "providers.yaml")
+    policies = load_policy_registry(root / "config" / "policies.yaml")
+    agents = load_agent_worker_registry(root / "config" / "agent_workers.yaml")
+    context = load_context_snapshot(root / "config" / "context.yaml", providers, agents)
+    engine = PolicyEngine(providers, policies, "interactive_balanced", context)
+    request = RouterRequest(
+        request_id="deathstar-q8-explicit-baseline-route",
+        route="chat_completions",
+        model="local/deathstar-lfm3-omni-2b-q8",
+        local_only=True,
+        required_capabilities={"chat"},
+    )
+
+    plan = engine.plan(request)
+    assert plan.profile_name == "exact_model"
+    assert plan.stages[0].candidates[0].provider.name == "llama-cpp-deathstar-omni-q8"
+    assert plan.stages[0].candidates[0].model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
+
+def test_deathstar_q8_projection_is_fully_identified_and_private(monkeypatch) -> None:
+    import time
+    from auto_router.runtime_projection import (
+        projection_checksum,
+        projection_signature,
+        validate_projection_document,
+    )
+
+    monkeypatch.setenv("AUTO_ROUTER_STRICT_OFFLINE", "true")
+    monkeypatch.delenv("DEATHSTAR_LFM3_OMNI_Q8_BASE_URL", raising=False)
+    provider = next(
+        p for p in load_provider_registry(
+            Path(__file__).resolve().parents[1] / "config" / "providers.yaml"
+        ).providers
+        if p.name == "llama-cpp-deathstar-omni-q8"
+    )
+    now = 1_700_000_000_000
+    payload = {
+        "schema_version": "1",
+        "source": "assistx",
+        "generation": 1,
+        "revision": "deathstar-q8-runtime-identity-v1",
+        "generated_at_ms": now,
+        "expires_at_ms": now + 60_000,
+        "providers": [provider.model_dump(mode="json")],
+    }
+    secret = "deathstar-q8-projection-test"
+    payload["checksum"] = projection_checksum(payload)
+    payload["signature"] = projection_signature(
+        payload["generation"], payload["checksum"],
+        payload["generated_at_ms"], payload["expires_at_ms"], secret
+    )
+    document = validate_projection_document(payload, secret=secret, now_ms=now + 1)
+    assert document.providers[0].models[0].artifact_fingerprint.startswith("sha256:")
+    assert document.providers[0].models[0].quantization == "Q8_0"
+    assert document.providers[0].allow_code_execution is False
+    assert document.providers[0].allow_agent_runtime is False
+
+
+def test_load_policy_registry(tmp_path: Path) -> None:
+    config = tmp_path / "policies.yaml"
+    config.write_text(
+        """
+profiles:
+  local_only:
+    stages:
+      - purpose: final
+        provider_classes: [local]
+        required_capabilities: [chat]
+classification:
+  default_profile: local_only
+""",
+        encoding="utf-8",
+    )
+
+    registry = load_policy_registry(config)
+
+    assert "local_only" in registry.profiles
+    assert registry.profiles["local_only"].stages[0].purpose == "final"
+
+
+
+def test_build_agent_job_request_defaults() -> None:
+    from auto_router.agent_jobs import build_agent_job_request
+
+    request = build_agent_job_request({"task": "review this repo"})
+
+    assert request.job_id
+    assert request.preferred_workers == []
+
+
+def test_load_context_snapshot_bootstraps_registries(tmp_path: Path) -> None:
+    from auto_router.config import AgentWorkerRegistry, ProviderRegistry, load_context_snapshot
+    from auto_router.models import AgentWorkerConfig, ModelConfig, ProviderConfig
+
+    context_path = tmp_path / "context.yaml"
+    providers = ProviderRegistry(
+        providers=[
+            ProviderConfig(
+                name="local",
+                type="lmstudio",
+                base_url="http://localhost:1234/v1",
+                quota_class="local",
+                models=[ModelConfig(alias="local/default", provider_model="local/default", capabilities={"chat"})],
+            ),
+            ProviderConfig(
+                name="cloud",
+                type="openai_compatible",
+                base_url="https://example.com/v1",
+                quota_class="fast_free",
+                models=[ModelConfig(alias="cloud/model", provider_model="cloud/model", capabilities={"chat"})],
+            ),
+        ]
+    )
+    agents = AgentWorkerRegistry(
+        agent_workers=[
+            AgentWorkerConfig(name="codex", type="codex", command="codex", enabled=True),
+        ]
+    )
+
+    snapshot = load_context_snapshot(context_path, providers, agents)
+
+    assert snapshot.local_provider_names() == ["local"]
+    assert snapshot.free_api_provider_names() == ["cloud"]
+    assert snapshot.running_local_node_names() == ["codex"]
+
+
+
+def test_context_provider_alias_lookup() -> None:
+    from auto_router.context import ContextProvider, ContextSnapshot, ExecutionLane
+
+    snapshot = ContextSnapshot(
+        providers=[
+            ContextProvider(
+                provider="lm_studio",
+                lane=ExecutionLane.local,
+                local=True,
+                can_use_free_api=False,
+                aliases=["lmstudio-r2d2", "local/default"],
+            )
+        ]
+    )
+
+    assert snapshot.provider_for("lmstudio-r2d2").provider == "lm_studio"
+    assert snapshot.provider_for("local/default").provider == "lm_studio"
+
+
+def test_project_live_models_merges_registry_snapshots_into_context(tmp_path: Path) -> None:
+    from auto_router.config import AgentWorkerRegistry, ProviderRegistry, _project_live_models, load_context_snapshot
+    from auto_router.live_models import LiveModelSnapshot
+    from auto_router.models import ModelConfig, ProviderConfig
+
+    providers = ProviderRegistry(
+        providers=[
+            ProviderConfig(
+                name="cerebras",
+                type="openai_compatible",
+                base_url="https://api.cerebras.ai/v1",
+                quota_class="fast_free",
+                models=[
+                    ModelConfig(
+                        alias="cerebras/flash-reasoner",
+                        provider_model="gpt-oss-120b",
+                        capabilities={"chat", "streaming"},
+                    )
+                ],
+            )
+        ]
+    )
+    context = load_context_snapshot(tmp_path / "context.yaml", providers, AgentWorkerRegistry())
+    projected = _project_live_models(
+        context,
+        providers,
+        [
+            LiveModelSnapshot(
+                provider="cerebras",
+                ok=True,
+                fetched_at=100,
+                expires_at=200,
+                models=[
+                    {"id": "gpt-oss-120b", "owned_by": "cerebras"},
+                    {"id": "new-live-model", "owned_by": "cerebras"},
+                ],
+            )
+        ],
+    )
+
+    model = projected.model_for("gpt-oss-120b")
+    assert model is not None
+    assert "gpt-oss-120b" in model.aliases
+    assert projected.model_for("new-live-model") is not None
+    assert projected.models_for_provider("cerebras")
+    assert len(projected.models_for_provider("cerebras")) == 2
+    assert projected.providers[0].models and len(projected.providers[0].models) == 2
