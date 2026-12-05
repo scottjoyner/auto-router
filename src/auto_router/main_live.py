@@ -31,6 +31,8 @@ import auto_router.assistx_routes as assistx_routes_module
 import auto_router.main as main_module
 from auto_router.access_paths import AccessPathChoice, RuntimeAccessPathSelector
 from auto_router.admission import RuntimeAdmissionController, RuntimeAdmissionLease
+from auto_router.physical_node_budget import load_physical_node_budget
+from auto_router.node_telemetry import telemetry_poll
 from auto_router.assistx_routes import register_assistx_routes
 from auto_router.close_aware_stream import CloseAwareStream
 from auto_router.claim_fence import assert_executor_claim_current
@@ -252,7 +254,14 @@ async def strict_offline_lifespan(_: FastAPI) -> AsyncIterator[None]:
 
     await main_module.load_state()
     providers = state.providers.enabled()
-    state.admission = RuntimeAdmissionController(providers)
+    telemetry_file = os.getenv("AUTO_ROUTER_NODE_TELEMETRY_FILE")
+    if telemetry_file is not None and not telemetry_file.strip():
+        raise ValueError("empty node telemetry path")
+    node_budget = load_physical_node_budget(
+        os.getenv("AUTO_ROUTER_PHYSICAL_NODE_BUDGET_FILE"),
+        adaptive=telemetry_file is not None,
+    )
+    state.admission = RuntimeAdmissionController(providers, node_budget=node_budget)
     state.access_paths = RuntimeAccessPathSelector(
         providers,
         cache_ttl_seconds=float(
@@ -262,7 +271,7 @@ async def strict_offline_lifespan(_: FastAPI) -> AsyncIterator[None]:
             os.getenv("AUTO_ROUTER_ACCESS_PATH_PROBE_TIMEOUT_SECONDS", "2")
         ),
     )
-    state.runtime_projection_manager = RuntimeProjectionManager(state)
+    state.runtime_projection_manager = RuntimeProjectionManager(state, node_budget=node_budget)
     init_otel()
     tasks: list[asyncio.Task[object]] = [
         asyncio.create_task(main_module.refresh_context_task()),
@@ -276,6 +285,8 @@ async def strict_offline_lifespan(_: FastAPI) -> AsyncIterator[None]:
                 projection_poll_task(state, state.runtime_projection_manager)
             )
         )
+    if telemetry_file is not None and node_budget is not None:
+        tasks.append(asyncio.create_task(telemetry_poll(node_budget, telemetry_file)))
     try:
         yield
     finally:

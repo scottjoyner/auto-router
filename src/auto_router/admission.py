@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from auto_router.models import Priority, ProviderCandidate, ProviderConfig
+from auto_router.physical_node_budget import PhysicalNodeBudget
 from auto_router.providers import ProviderError
-
 
 _PRIORITY_RANK: dict[Priority, int] = {
     Priority.critical: 0,
@@ -56,6 +56,26 @@ class RuntimeAdmissionLease:
 
     async def __aexit__(self, *_: object) -> None:
         await self.release()
+
+
+class _NodeRuntimeLease(RuntimeAdmissionLease):
+    def __init__(
+        self, runtime: RuntimeAdmissionLease, budget: PhysicalNodeBudget, key: str
+    ) -> None:
+        self._runtime = runtime
+        self._budget = budget
+        self._key = key
+        self._release_task: asyncio.Task[None] | None = None
+
+    async def _release_both(self) -> None:
+        # Retain the node reservation if runtime cleanup fails.
+        await self._runtime.release()
+        self._budget.release(self._key)
+
+    async def release(self) -> None:
+        if self._release_task is None:
+            self._release_task = asyncio.create_task(self._release_both())
+        await asyncio.shield(self._release_task)
 
 
 class _RuntimeGate:
@@ -202,12 +222,19 @@ class _RuntimeGate:
 class RuntimeAdmissionController:
     """Per-physical-runtime admission control for the strict-offline entrypoint."""
 
-    def __init__(self, providers: Iterable[ProviderConfig]) -> None:
+    def __init__(
+        self, providers: Iterable[ProviderConfig], *, node_budget: PhysicalNodeBudget | None = None
+    ) -> None:
+        self._node_budget = node_budget
+        self._provider_nodes: dict[str, str | None] = {}
         self._gates: dict[str, _RuntimeGate] = {}
         self._provider_runtime_keys: dict[str, str] = {}
         self._retired_gates: dict[str, list[_RuntimeGate]] = {}
 
         for provider in providers:
+            if not provider.enabled:
+                continue
+            self._provider_nodes[provider.name] = provider.node_id
             runtime_id = str(provider.runtime_instance_id or "").strip()
             slots = int(provider.parallel_slots)
             if not runtime_id:
@@ -222,9 +249,7 @@ class RuntimeAdmissionController:
             )
             existing = self._gates.get(runtime_id)
             if existing is not None and existing.config != config:
-                raise RuntimeError(
-                    f"conflicting admission configuration for runtime {runtime_id}"
-                )
+                raise RuntimeError(f"conflicting admission configuration for runtime {runtime_id}")
             self._gates.setdefault(runtime_id, _RuntimeGate(config))
             self._provider_runtime_keys[provider.name] = runtime_id
 
@@ -237,9 +262,7 @@ class RuntimeAdmissionController:
         for gate in previous._gates.values():
             gate.retired = True
         for runtime_id, gates in previous._retired_gates.items():
-            self._retired_gates[runtime_id] = [
-                gate for gate in gates if gate.active or gate.queued
-            ]
+            self._retired_gates[runtime_id] = [gate for gate in gates if gate.active or gate.queued]
         for runtime_id, gate in previous._gates.items():
             if gate.active or gate.queued:
                 self._retired_gates.setdefault(runtime_id, []).append(gate)
@@ -271,7 +294,18 @@ class RuntimeAdmissionController:
                 retryable=True,
             )
         self._retired_gates.pop(runtime_key, None)
-        return await gate.acquire(priority)
+        runtime = await gate.acquire(priority)
+        if self._node_budget is None:
+            return runtime
+        try:
+            key = self._node_budget.acquire(self._provider_nodes.get(candidate.provider.name))
+        except BaseException:
+            await asyncio.shield(runtime.release())
+            raise
+        return _NodeRuntimeLease(runtime, self._node_budget, key)
+
+    def physical_node_snapshot(self) -> dict[str, dict[str, int | str]]:
+        return self._node_budget.snapshot() if self._node_budget is not None else {}
 
     def snapshot(self) -> list[dict[str, Any]]:
         return [self._gates[key].snapshot() for key in sorted(self._gates)]
