@@ -938,9 +938,14 @@ async def _execute_plan(
                 payload["auto_router"]["latency_ms"] = latency_ms
                 # Never preserve a provider-supplied attribution object.
                 payload.pop("mobile_execution_attribution", None)
-                attribution = mobile_execution_attribution(
-                    router_request, candidate, response, plan.profile_name, latency_ms
-                )
+                try:
+                    attribution = mobile_execution_attribution(
+                        router_request, candidate, response, plan.profile_name, latency_ms
+                    )
+                except Exception:
+                    # Observability is not an execution retry trigger.
+                    attribution = None
+                    logger.warning("mobile attribution unavailable", exc_info=False)
                 if attribution is not None:
                     payload["mobile_execution_attribution"] = attribution
                 return JSONResponse(payload, status_code=response.status_code)
