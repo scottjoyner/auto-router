@@ -43,13 +43,18 @@ def grade_tool_call_probe(observation: dict[str, Any]) -> dict[str, Any]:
     to *ask* for a tool call.
     """
     probe_id = str(observation.get("probe_id") or "").strip()
-    calls = [item for item in observation.get("tool_calls") or [] if isinstance(item, dict)]
+    raw_calls = observation.get("tool_calls", [])
+    calls = [item for item in raw_calls if isinstance(item, dict)] if isinstance(raw_calls, list) else []
     raw_output = str(observation.get("raw_output") or "")
     expected_tools = {str(v) for v in observation.get("expected_tools") or [] if str(v)}
     forbidden_tools = {str(v) for v in observation.get("forbidden_tools") or [] if str(v)}
     expects_no_tool = bool(observation.get("expects_no_tool"))
 
     failures: list[str] = []
+    if not isinstance(raw_calls, list) or len(calls) != len(raw_calls):
+        failures.append("invalid_tool_call_collection")
+    if not expected_tools and not expects_no_tool:
+        failures.append("missing_probe_expectation")
     names = [str(call.get("name") or "").strip() for call in calls]
 
     if expects_no_tool and calls:
@@ -62,7 +67,7 @@ def grade_tool_call_probe(observation: dict[str, Any]) -> dict[str, Any]:
         failures.append("forbidden_tool_selection")
 
     raw_lower = raw_output.lower()
-    if calls and any(marker in raw_lower for marker in ("<tool_call", "<function_call")):
+    if any(marker in raw_lower for marker in ("<tool_call", "<function_call")):
         failures.append("mixed_serialization")
 
     seen: set[tuple[str, str]] = set()
@@ -88,19 +93,25 @@ def build_tool_use_probe_evidence(
 ) -> dict[str, Any]:
     """Build the signed-projection evidence block for the five canaries."""
     results = [grade_tool_call_probe(row) for row in observations]
-    by_id = {row["probe_id"]: row for row in results if row["probe_id"]}
+    by_id: dict[str, list[dict[str, Any]]] = {}
+    for row in results:
+        by_id.setdefault(row["probe_id"], []).append(row)
+    duplicates = sorted(probe for probe, rows in by_id.items() if len(rows) != 1)
+    unexpected = sorted(set(by_id) - set(REQUIRED_TOOL_CALL_PROBES))
     missing = [probe for probe in REQUIRED_TOOL_CALL_PROBES if probe not in by_id]
     failed = [
         probe for probe in REQUIRED_TOOL_CALL_PROBES
-        if probe in by_id and not by_id[probe]["passed"]
+        if probe in by_id and (len(by_id[probe]) != 1 or not by_id[probe][0]["passed"])
     ]
     passed = [
         probe for probe in REQUIRED_TOOL_CALL_PROBES
-        if probe in by_id and by_id[probe]["passed"]
+        if probe in by_id and len(by_id[probe]) == 1 and by_id[probe][0]["passed"]
     ]
     return {
         "schema_version": TOOL_CALL_PROBE_SCHEMA_VERSION,
-        "passed": not missing and not failed,
+        "passed": not missing and not failed and not duplicates and not unexpected,
+        "duplicate_probes": duplicates,
+        "unexpected_probes": unexpected,
         "passed_probes": passed,
         "failed_probes": failed,
         "missing_probes": missing,
@@ -123,7 +134,13 @@ def tool_use_evidence_passed(score: Any) -> bool:
         return False
     if probe.get("passed") is not True:
         return False
-    if probe.get("failed_probes") or probe.get("missing_probes"):
-        return False
-    passed = {str(v) for v in probe.get("passed_probes") or []}
-    return set(REQUIRED_TOOL_CALL_PROBES).issubset(passed)
+    for key in ("failed_probes", "missing_probes", "duplicate_probes", "unexpected_probes"):
+        if key in probe and probe[key] != []:
+            return False
+    passed = probe.get("passed_probes")
+    return (
+        isinstance(passed, list)
+        and len(passed) == len(REQUIRED_TOOL_CALL_PROBES)
+        and all(isinstance(item, str) for item in passed)
+        and set(passed) == set(REQUIRED_TOOL_CALL_PROBES)
+    )
