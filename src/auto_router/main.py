@@ -38,6 +38,7 @@ from auto_router.provider_circuit_diagnostics import annotate_health_with_open_m
 from auto_router.signal_registry import ContextSignalStore, provider_health_signals, signal_snapshot
 from auto_router.models import ExecutionPlan, Priority, ProviderCandidate, ProviderHealth, ProviderResponse, RouterRequest
 from auto_router.policy import PolicyEngine, mobile_artifact_request, mobile_artifact_matches
+from auto_router.mobile_execution_attribution import mobile_execution_attribution
 from auto_router.providers import AgentGatewayProviderAdapter, ProviderError, ProviderStreamResponse, build_provider
 from auto_router.gateway import build_agentgateway_status
 from auto_router.live_model_routes import merge_discovered_lmstudio_providers, refresh_provider_models
@@ -935,6 +936,18 @@ async def _execute_plan(
                 )
                 payload = _normalize_response_payload(response, stage.purpose.value, plan.profile_name)
                 payload["auto_router"]["latency_ms"] = latency_ms
+                # Never preserve a provider-supplied attribution object.
+                payload.pop("mobile_execution_attribution", None)
+                try:
+                    attribution = mobile_execution_attribution(
+                        router_request, candidate, response, plan.profile_name, latency_ms
+                    )
+                except Exception:
+                    # Observability is not an execution retry trigger.
+                    attribution = None
+                    logger.warning("mobile attribution unavailable", exc_info=False)
+                if attribution is not None:
+                    payload["mobile_execution_attribution"] = attribution
                 return JSONResponse(payload, status_code=response.status_code)
             except asyncio.CancelledError:
                 policy_engine.mark_inflight_end(owner)
