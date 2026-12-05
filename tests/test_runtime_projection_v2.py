@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import base64
 from copy import deepcopy
 from pathlib import Path
@@ -180,6 +181,64 @@ async def test_manager_applies_and_refreshes_same_ed25519_generation(monkeypatch
     conflict = sign_document(private_key, item=provider(slots=2))
     with pytest.raises(ValueError, match="checksum conflict"):
         await manager.apply(conflict)
+
+
+@pytest.mark.asyncio
+async def test_projection_poll_uses_scoped_internal_service_token(monkeypatch):
+    from auto_router import runtime_projection as poll_module
+
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"synthetic": True}
+
+    class FakeClient:
+        def __init__(self, *, timeout, auth):
+            captured["client_auth"] = auth
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, url, **kwargs):
+            captured["url"] = url
+            captured["headers"] = kwargs.get("headers")
+            return FakeResponse()
+
+    class FakeManager:
+        async def apply(self, payload):
+            captured["payload"] = payload
+
+    monkeypatch.setattr(poll_module.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setenv(
+        "AUTO_ROUTER_RUNTIME_PROJECTION_URL",
+        "http://assistx.test/api/router/runtime-projection",
+    )
+    monkeypatch.setenv(
+        "AUTO_ROUTER_INTERNAL_SERVICE_TOKEN",
+        "synthetic-service-token",
+    )
+    monkeypatch.setenv("AUTO_ROUTER_RUNTIME_PROJECTION_INTERVAL_SECONDS", "1")
+
+    async def stop_after_one_poll(_interval):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(poll_module.asyncio, "sleep", stop_after_one_poll)
+    with pytest.raises(asyncio.CancelledError):
+        await poll_module.projection_poll_task(None, FakeManager())
+
+    assert captured["url"] == "http://assistx.test/api/router/runtime-projection"
+    assert captured["headers"] == {
+        "X-AssistX-Internal-Token": "synthetic-service-token"
+    }
+    assert captured["client_auth"] is None
+    assert captured["payload"] == {"synthetic": True}
 
 
 def test_reconciled_entrypoint_imports_v2_projection_manager():

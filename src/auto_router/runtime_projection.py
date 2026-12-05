@@ -492,11 +492,21 @@ async def projection_poll_task(
     )
     username = os.getenv("AUTO_ROUTER_ASSISTX_BASIC_AUTH_USER", "").strip()
     password = os.getenv("AUTO_ROUTER_ASSISTX_BASIC_AUTH_PASS", "").strip()
-    auth = httpx.BasicAuth(username, password) if username or password else None
+    service_token = os.getenv("AUTO_ROUTER_INTERNAL_SERVICE_TOKEN", "").strip()
+    auth = (
+        httpx.BasicAuth(username, password)
+        if not service_token and (username or password)
+        else None
+    )
+    headers = (
+        {"X-AssistX-Internal-Token": service_token}
+        if service_token
+        else None
+    )
     while True:
         try:
             async with httpx.AsyncClient(timeout=timeout, auth=auth) as client:
-                response = await client.get(url)
+                response = await client.get(url, headers=headers)
                 response.raise_for_status()
                 payload = response.json()
             await manager.apply(payload)
