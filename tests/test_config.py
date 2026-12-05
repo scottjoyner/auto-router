@@ -28,7 +28,7 @@ providers:
     assert "chat" in registry.providers[0].models[0].capabilities
 
 
-def test_macbook_air_provider_registry_includes_live_tailnet_models() -> None:
+def test_macbook_air_provider_stays_disabled_until_live_completion_proof() -> None:
     config_path = Path(__file__).resolve().parents[1] / "config" / "providers.yaml"
 
     registry = load_provider_registry(config_path)
@@ -36,13 +36,27 @@ def test_macbook_air_provider_registry_includes_live_tailnet_models() -> None:
 
     assert provider.node_id == "scotts-macbook-air"
     assert provider.base_url.endswith("scotts-macbook-air.tailcb8954.ts.net:1234/v1")
-    model_ids = {model.provider_model for model in provider.models}
-    # macbook-air is Apple Silicon, so it serves the MLX build of the 0.8B.
-    # e473e48 switched this entry from the llama.cpp build to qwen3.5-0.8b-mlx
-    # (its runtime_instance_id still reads ...qwen3.5-0.8b-mlx) and this assertion
-    # was never updated to match.
-    assert "qwen3.5-0.8b-mlx" in model_ids
-    assert "refinedtoolcallv5-3b" in model_ids
+    assert provider.enabled is False
+    assert provider.models == []
+
+
+def test_deathstar_lfm3_omni_q8_provider_matches_native_identity() -> None:
+    config_path = Path(__file__).resolve().parents[1] / "config" / "providers.yaml"
+
+    registry = load_provider_registry(config_path)
+    provider = next(provider for provider in registry.providers if provider.name == "lmstudio-deathstar-lfm3-omni-q8")
+
+    assert provider.enabled is True
+    assert provider.node_id == "deathstar-XPS-8920"
+    assert provider.runtime_instance_id == "deathstar-lfm3-omni-2b-q8-rx480"
+    assert provider.base_url == "http://100.78.106.121:1236/v1"
+    assert provider.parallel_slots == 1
+    assert provider.queue_limit == 0
+    model = provider.models[0]
+    assert model.alias == "local/deathstar-lfm3-omni-q8"
+    assert model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
+    assert model.context_window == 8192
+    assert {"chat", "low_latency", "tool_use", "local_only"} <= model.capabilities
 
 
 def test_load_policy_registry(tmp_path: Path) -> None:

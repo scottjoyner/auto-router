@@ -74,6 +74,26 @@ providers:
         capabilities: [chat, streaming, json, low_latency, local_only, quick_iteration, reasoning, hermes_worker]
         context_window: 262144
 
+  # Direct LFM3 Omni 2B Q8 lane on Deathstar RX480. Native model catalog and
+  # single idle 8K slot verified 2026-12-05; tool-call reliability probes 5/5.
+  # One in-flight request, no queue, short context: fast intent/tool routing only.
+  - name: lmstudio-deathstar-lfm3-omni-q8
+    type: lmstudio
+    node_id: deathstar-XPS-8920
+    runtime_instance_id: deathstar-lfm3-omni-2b-q8-rx480
+    enabled: true
+    base_url: http://100.78.106.121:1236/v1
+    priority: 70
+    quota_class: local
+    parallel_slots: 1
+    queue_limit: 0
+    queue_timeout_seconds: 0
+    models:
+      - alias: local/deathstar-lfm3-omni-q8
+        provider_model: deathstar-lfm3-omni-2b-q8-rx480
+        capabilities: [chat, streaming, json, low_latency, local_only, quick_iteration, classification, tool_use, hermes_worker]
+        context_window: 8192
+
   - name: lmstudio-x1-370
     type: lmstudio
     node_id: x1-370
@@ -203,25 +223,23 @@ providers:
         capabilities: [embeddings, embed, embedding, local_only]
         context_window: 8192
 
+  # MacBook Air LFM3 Omni is configured but has not passed a real completion
+  # check. Keep it out of routing until the endpoint proves it can answer.
   - name: lmstudio-scotts-macbook-air
     type: lmstudio
     node_id: scotts-macbook-air
     runtime_instance_id: scotts-macbook-air-lfm3-omni-2b
-    enabled: true
+    enabled: false
     base_url: ${LMSTUDIO_MACBOOK_AIR_BASE_URL:-http://scotts-macbook-air.tailcb8954.ts.net:1234/v1}
     access_urls:
       - http://100.85.64.117:1234/v1
     api_key_env: LMSTUDIO_MACBOOK_AIR_API_KEY
     priority: 150
     quota_class: local
-    parallel_slots: 2
+    parallel_slots: 0
     queue_limit: 0
     queue_timeout_seconds: 0
-    models:
-      - alias: local/quick-iterate
-        provider_model: lfm3-omni-2b
-        capabilities: [chat, streaming, json, local_only, quick_iteration, reasoning]
-        context_window: 262144
+    models: []
   - name: lmstudio-destroyer
     type: lmstudio
     node_id: destroyer

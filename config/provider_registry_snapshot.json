@@ -57,7 +57,10 @@
     "lmstudio-x1-370": [
       "text-embedding-nomic-embed-text-v1.5",
       "toolcall-v5-3b-combined-r2"
+    ],
+    "lmstudio-deathstar-lfm3-omni-q8": [
+      "deathstar-lfm3-omni-2b-q8-rx480"
     ]
   },
-  "recorded_at": "2026-10-17T01:46:38-04:00"
+  "recorded_at": "2026-12-05T04:18:00Z"
 }
