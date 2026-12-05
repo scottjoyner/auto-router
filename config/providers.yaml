@@ -237,26 +237,25 @@ providers:
         capabilities: [embeddings, embed, embedding, local_only]
         context_window: 8192
 
+  # Exact resident MacBook Air Omni model; capacity approval is separate.
   - name: lmstudio-scotts-macbook-air
     type: lmstudio
     node_id: scotts-macbook-air
-    runtime_instance_id: scotts-macbook-air-qwen3.5-0.8b-mlx
+    runtime_instance_id: scotts-macbook-air-lfm3-omni-2b-20261205
     enabled: true
-    base_url: ${LMSTUDIO_MACBOOK_AIR_BASE_URL:-http://scotts-macbook-air.tailcb8954.ts.net:1234/v1}
+    base_url: ${LMSTUDIO_MACBOOK_AIR_BASE_URL:-http://100.85.64.117:1234/v1}
     priority: 150
     quota_class: local
-    parallel_slots: 2
+    parallel_slots: 1
     queue_limit: 0
     queue_timeout_seconds: 0
+    allow_agent_runtime: false
+    allow_code_execution: false
     models:
-      - alias: local/quick-iterate
-        provider_model: ternary-bonsai-2-2b-mlx
-        capabilities: [chat, streaming, json, low_latency, local_only, quick_iteration, reasoning]
-        context_window: 262144
-      - alias: local/tool-call
-        provider_model: ternary-bonsai-2-4b-mlx
-        capabilities: [chat, streaming, code, json, local_only, hermes_worker, tool_use]
-        context_window: 131072
+      - alias: local/macbook-air-lfm3-omni-2b
+        provider_model: lfm3-omni-2b
+        capabilities: [chat, local_only, low_latency, classification]
+        context_window: 4096
   - name: lmstudio-destroyer
     type: lmstudio
     node_id: destroyer
