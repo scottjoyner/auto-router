@@ -106,44 +106,54 @@ nodes:
         detail: Fresh Beelink LM Studio endpoint for worker dispatch
         priority: 43
   - node_id: scotts-macbook-air
-    display_name: Mobile Speed Demon (MacBook Air)
+    display_name: MacBook Air (unqualified)
     lane: local
     local: true
     can_use_free_api: false
-    running: true
-    capabilities: [fast_draft, low_latency, quick_iteration, hermes_worker]
-    detail: 8GB RAM M2 MacBook Air; live tailnet LM Studio endpoint for short low-latency drafts and worker-sized tool calls
+    running: false
+    capabilities: [fast_draft, low_latency, quick_iteration]
+    detail: 8GB M2; LM Studio LFM3 Omni endpoint has not passed a real completion check; excluded from routing
     services:
       - service_id: provider.lmstudio-scotts-macbook-air.api
         name: MacBook Air LM Studio
-        url: http://scotts-macbook-air.tailcb8954.ts.net:1234/v1
-        health_url: http://scotts-macbook-air.tailcb8954.ts.net:1234/v1/models
+        url: http://100.85.64.117:1234/v1
+        health_url: http://100.85.64.117:1234/v1/models
         service_type: openai_compatible_api
         node_id: scotts-macbook-air
         provider: lmstudio-scotts-macbook-air
-        status: unknown
-        tags: [lmstudio, local_llm, openai_compatible, tailnet_discovered, hermes_worker]
-        detail: Live tailnet-discovered MacBook Air LM Studio endpoint
-        priority: 45
+        status: offline
+        tags: [lmstudio, local_llm, openai_compatible, unqualified]
+        detail: No successful inference completion verified; do not route
+        priority: 90
   - node_id: deathstar
     display_name: GPU Specialist (Deathstar)
     lane: local
     local: true
     can_use_free_api: false
     running: true
-    capabilities: [gpu_accelerated, fast_inference]
-    detail: RX 480 8GB
+    capabilities: [gpu_accelerated, fast_inference, low_latency]
+    detail: RX 480 8GB; supervised LFM3 Omni 2B Q8 on Vulkan0, 8K context, one slot
     services:
       - service_id: deathstar.lmstudio
-        name: Deathstar LM Studio
-        url: http://deathstar-XPS-8920:1234/v1
-        health_url: http://deathstar-XPS-8920:1234/v1/models
+        name: Legacy Deathstar LM Studio
+        url: http://100.78.106.121:1234/v1
+        health_url: http://100.78.106.121:1234/v1/models
         service_type: lmstudio
         node_id: deathstar
-        status: unknown
-        tags: [local_llm, lmstudio, openai_compatible]
-        detail: Deathstar local GPU model endpoint
-        priority: 41
+        status: offline
+        tags: [local_llm, lmstudio, openai_compatible, legacy]
+        detail: Legacy :1234 endpoint is unreachable and is not admitted for inference
+        priority: 90
+      - service_id: deathstar.lfm3.omni.q8
+        name: Deathstar LFM3 Omni 2B Q8
+        url: http://100.78.106.121:1236/v1
+        health_url: http://100.78.106.121:1236/v1/models
+        service_type: openai_compatible_api
+        node_id: deathstar
+        status: online
+        tags: [local_llm, llama_cpp, openai_compatible, lfm3, low_latency, hermes_worker]
+        detail: Supervised RX480 Vulkan0 runtime; Q8 weights; 8192 context; parallel 1
+        priority: 10
       - service_id: deathstar.neo4j.browser
         name: Deathstar Neo4j Browser
         url: http://deathstar-XPS-8920:7474
@@ -240,20 +250,41 @@ providers:
     local: true
     can_use_free_api: false
     free_api_credits: null
-    blocked: false
-    detail: local GPU endpoint
+    blocked: true
+    detail: Legacy :1234 LM Studio endpoint is unreachable; superseded by the supervised Q8 runtime
     services:
       - service_id: provider.lmstudio-deathstar.api
-        name: LM Studio Deathstar API
-        url: http://deathstar-XPS-8920:1234/v1
-        health_url: http://deathstar-XPS-8920:1234/v1/models
+        name: Legacy LM Studio Deathstar API
+        url: http://100.78.106.121:1234/v1
+        health_url: http://100.78.106.121:1234/v1/models
         service_type: openai_compatible_api
         node_id: deathstar
         provider: lmstudio-deathstar
-        status: unknown
-        tags: [lmstudio, local_llm]
-        detail: Provider URL used by auto-router
-        priority: 41
+        status: offline
+        tags: [lmstudio, local_llm, legacy]
+        detail: Disabled legacy provider; do not route
+        priority: 90
+  - provider: llama-cpp-deathstar-omni-q8
+    node_id: deathstar
+    lane: local
+    local: true
+    can_use_free_api: false
+    free_api_credits: null
+    blocked: false
+    capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification]
+    detail: Supervised RX480 LFM3 Omni 2B Q8; 8K context; one in-flight request; tool effects remain separately authorized
+    services:
+      - service_id: provider.llama-cpp-deathstar-omni-q8.api
+        name: Deathstar LFM3 Omni 2B Q8 API
+        url: http://100.78.106.121:1236/v1
+        health_url: http://100.78.106.121:1236/v1/models
+        service_type: openai_compatible_api
+        node_id: deathstar
+        provider: llama-cpp-deathstar-omni-q8
+        status: online
+        tags: [llama_cpp, local_llm, lfm3, low_latency, hermes_worker]
+        detail: Provider URL for the supervised Deathstar RX480 Q8 runtime
+        priority: 10
   - provider: lmstudio-beelink-ryzen-7-mini-pc
     node_id: beelink-ryzen-7-mini-pc
     lane: local

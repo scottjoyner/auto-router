@@ -59,20 +59,45 @@ providers:
     quota_class: local
     models: []
 
+  # Legacy LM Studio :1234 catalog is unreachable and must not receive inference.
   - name: lmstudio-deathstar
     type: lmstudio
-    node_id: deathstar-XPS-8920
-    enabled: true
+    node_id: deathstar
+    enabled: false
     base_url: ${LMSTUDIO_DEATHSTAR_BASE_URL:-http://100.78.106.121:1234/v1}
-    # Deathstar's RX 480 is actively used by auto-ingest diarization.
-    # Keep this endpoint available as a constrained fallback.
     priority: 220
     quota_class: local
+    models: []
+
+  # Supervised Deathstar RX480 LFM3 Omni 2B Q8 runtime. The native model
+  # catalog and real chat completion were verified on :1236. One 8K slot;
+  # no queue. Tool-call generation does not authorize tool execution.
+  - name: llama-cpp-deathstar-omni-q8
+    type: llama_cpp
+    node_id: deathstar
+    runtime_instance_id: deathstar-rx480-lfm3-omni-2b-q8-1236
+    runtime_kind: llama.cpp
+    runtime_version: "0.7.0-dev (build 0, commit unknown)"
+    headless: true
+    enabled: true
+    base_url: ${DEATHSTAR_LFM3_OMNI_Q8_BASE_URL:-http://100.78.106.121:1236/v1}
+    access_urls:
+      - http://100.78.106.121:1236/v1
+    priority: 80
+    quota_class: local
+    parallel_slots: 1
+    queue_limit: 0
+    queue_timeout_seconds: 0
+    allow_agent_runtime: false
+    allow_code_execution: false
     models:
-      - alias: local/deathstar-0.8b
-        provider_model: qwen3.5-0.8b-claude-4.6-opus-reasoning-distilled
-        capabilities: [chat, streaming, json, low_latency, local_only, quick_iteration, reasoning, hermes_worker]
-        context_window: 262144
+      - alias: local/deathstar-lfm3-omni-2b-q8
+        provider_model: deathstar-lfm3-omni-2b-q8-rx480
+        model_instance_id: deathstar-rx480-lfm3-omni-2b-q8-20261205
+        artifact_fingerprint: sha256:59118f661eaacb93d204723d76355b53347f0940b508c11412f6290fd49158d4
+        quantization: Q8_0
+        capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification]
+        context_window: 8192
 
   - name: lmstudio-x1-370
     type: lmstudio
@@ -203,25 +228,23 @@ providers:
         capabilities: [embeddings, embed, embedding, local_only]
         context_window: 8192
 
+  # MacBook Air LFM3 Omni is configured but has not passed a real completion
+  # check. Keep it out of routing until the endpoint proves it can answer.
   - name: lmstudio-scotts-macbook-air
     type: lmstudio
     node_id: scotts-macbook-air
     runtime_instance_id: scotts-macbook-air-lfm3-omni-2b
-    enabled: true
+    enabled: false
     base_url: ${LMSTUDIO_MACBOOK_AIR_BASE_URL:-http://scotts-macbook-air.tailcb8954.ts.net:1234/v1}
     access_urls:
       - http://100.85.64.117:1234/v1
     api_key_env: LMSTUDIO_MACBOOK_AIR_API_KEY
     priority: 150
     quota_class: local
-    parallel_slots: 2
+    parallel_slots: 0
     queue_limit: 0
     queue_timeout_seconds: 0
-    models:
-      - alias: local/quick-iterate
-        provider_model: lfm3-omni-2b
-        capabilities: [chat, streaming, json, local_only, quick_iteration, reasoning]
-        context_window: 262144
+    models: []
   - name: lmstudio-destroyer
     type: lmstudio
     node_id: destroyer
