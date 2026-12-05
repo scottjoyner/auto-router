@@ -58,6 +58,8 @@ services:
       - ./config:/app/config:ro
       - ./data:/data
       - ./artifacts:/artifacts
+      # Local-only provider credentials are supplied out of band. Never commit token bytes.
+      - ${AUTO_ROUTER_PROVIDER_SECRETS_DIR:-./provider-secrets}:/run/provider-secrets:ro
       # service_scanner.discover_tailnet_lmstudio_services() shells out to
       # `tailscale status --json`, so the CLI binary must be reachable inside the
       # container. The daemon socket is deliberately NOT mounted: nothing reads it,
