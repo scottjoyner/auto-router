@@ -106,24 +106,33 @@ providers:
         capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification]
         context_window: 8192
 
+  # Shared LM Studio server: both resident models use one conservative
+  # admission slot across the physical host until swap pressure is resolved.
   - name: lmstudio-x1-370
     type: lmstudio
     node_id: x1-370
+    runtime_instance_id: x1-370-lmstudio-dual-20261205
     enabled: true
     base_url: ${LMSTUDIO_X1_BASE_URL:-http://host.docker.internal:1234/v1}
+    api_key_file: /run/provider-secrets/x1-lmstudio.token
     priority: 100
     quota_class: local
+    parallel_slots: 1
+    queue_limit: 0
+    queue_timeout_seconds: 0
+    allow_agent_runtime: false
+    allow_code_execution: false
     models:
-      # x1-370's LM Studio currently exposes one model. The three this provider
-      # previously listed were confirmed served at 12:27 and gone by 14:2x with no
-      # operator action, so enumerating them here was a snapshot of a moving
-      # target rather than a durable fact. Model identity for this host comes
-      # from runtime discovery (live_model_routes.refresh_provider_models writes
-      # the sqlite registry), not from this file.
-      - alias: local/quick
-        provider_model: toolcall-v5-3b-combined-r2
-        capabilities: [chat, streaming, code, json, local_only, hermes_worker]
-        context_window: 131072
+      - alias: local/inkling-2-mini
+        provider_model: thinkingmachines/inkling-2-mini
+        quantization: Q4_K_M
+        capabilities: [chat, local_only, reasoning]
+        context_window: 32768
+      - alias: local/qwen4-35b-a3b
+        provider_model: qwen/qwen4-35b-a3b
+        quantization: Q4_K_M
+        capabilities: [chat, local_only, reasoning]
+        context_window: 32768
 
   # x1 FastFlowLM/Lemonade NPU lane. This is a separate runtime from the
   # LM Studio :1234 provider above. The API does not expose a context limit;
