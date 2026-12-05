@@ -109,12 +109,14 @@ class AssistXEventDispatcher:
         max_attempts: int = 5,
         basic_auth_user: str = "",
         basic_auth_pass: str = "",
+        service_token: str = "",
     ):
         self.outbox = outbox
         self.sink_url = sink_url
         self.timeout_seconds = timeout_seconds
         self.max_attempts = max_attempts
         self.basic_auth = (basic_auth_user, basic_auth_pass) if basic_auth_user and basic_auth_pass else None
+        self.service_token = service_token.strip()
 
     @property
     def configured(self) -> bool:
@@ -155,10 +157,16 @@ class AssistXEventDispatcher:
         event_id = str(event["event_id"])
         envelope = _build_canonical_envelope(event)
         try:
+            headers = (
+                {"X-AssistX-Internal-Token": self.service_token}
+                if self.service_token
+                else None
+            )
             response = await client.post(
                 str(self.sink_url),
                 json=envelope,
-                auth=self.basic_auth,
+                headers=headers,
+                auth=None if self.service_token else self.basic_auth,
             )
         except Exception:
             # Transport exception details may contain sensitive sink URLs,

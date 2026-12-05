@@ -66,6 +66,40 @@ async def test_dispatcher_marks_success_delivered(monkeypatch, tmp_path) -> None
 
 
 @pytest.mark.asyncio
+async def test_dispatcher_prefers_scoped_internal_service_token(monkeypatch, tmp_path):
+    outbox = EventOutbox(f"sqlite:///{tmp_path / 'router.sqlite3'}")
+    outbox.enqueue(
+        OutboxEvent(
+            event_type="router.service_snapshot.recorded",
+            idempotency_key="service:internal-token:1:online",
+            payload={"service_id": "internal-token"},
+        )
+    )
+    captured = {}
+
+    async def fake_post(self, url, json, **kwargs):
+        captured.update(kwargs)
+        return httpx.Response(202, json={"ok": True})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    dispatcher = AssistXEventDispatcher(
+        outbox,
+        sink_url="http://assistx.test/api/events",
+        basic_auth_user="operator",
+        basic_auth_pass="must-not-be-sent",
+        service_token="synthetic-service-token",
+    )
+
+    result = await dispatcher.dispatch_pending()
+
+    assert result[0].status == "delivered"
+    assert captured["headers"] == {
+        "X-AssistX-Internal-Token": "synthetic-service-token"
+    }
+    assert captured["auth"] is None
+
+
+@pytest.mark.asyncio
 async def test_dispatcher_dead_letters_409_idempotency_conflict(monkeypatch, tmp_path) -> None:
     outbox = EventOutbox(f"sqlite:///{tmp_path / 'router.sqlite3'}")
     outbox.enqueue(

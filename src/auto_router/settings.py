@@ -144,6 +144,9 @@ class Settings(BaseSettings):
     backlog_burn_interval_seconds: int = 60
     assistx_basic_auth_user: str = ""
     assistx_basic_auth_pass: str = ""
+    # Least-privilege service credential for AssistX event ingest and runtime
+    # projection reads. It is not an operator/admin credential.
+    internal_service_token: str = ""
     # In-process agent execution. This is TRANSITIONAL: the canonical execution
     # authority is (Paperclip via) auto-assist. When disabled (default), tool-capable
     # route decisions still produce a RouteDecision + job record metadata but the
