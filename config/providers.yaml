@@ -59,13 +59,13 @@ providers:
     quota_class: local
     models: []
 
+  # Legacy LM Studio :1234 entry. The old Qwen 0.8B catalog is no longer
+  # reachable from the router; keep its identity for audit, but do not route to it.
   - name: lmstudio-deathstar
     type: lmstudio
     node_id: deathstar-XPS-8920
-    enabled: true
+    enabled: false
     base_url: ${LMSTUDIO_DEATHSTAR_BASE_URL:-http://100.78.106.121:1234/v1}
-    # Deathstar's RX 480 is actively used by auto-ingest diarization.
-    # Keep this endpoint available as a constrained fallback.
     priority: 220
     quota_class: local
     models:
@@ -73,6 +73,33 @@ providers:
         provider_model: qwen3.5-0.8b-claude-4.6-opus-reasoning-distilled
         capabilities: [chat, streaming, json, low_latency, local_only, quick_iteration, reasoning, hermes_worker]
         context_window: 262144
+
+  # Active Deathstar RX 480 LFM3 Omni Q8 runtime. It is a dedicated bare
+  # llama.cpp server, not LM Studio: /v1/models lists only the model resident
+  # in this supervised process. One slot, no queue, bounded to its measured 8K
+  # context. The model generates tool calls, but agent/tool execution remains
+  # separately gated by the runtime's execution-authority checks.
+  - name: llama-cpp-deathstar-omni-q8
+    type: llama_cpp
+    node_id: deathstar
+    runtime_instance_id: deathstar-rx480-lfm3-omni-2b-q8-1236
+    runtime_kind: llama.cpp
+    runtime_version: "0.7.0-dev (build 0, commit unknown)"
+    headless: true
+    enabled: true
+    base_url: ${DEATHSTAR_LFM3_OMNI_Q8_BASE_URL:-http://100.78.106.121:1236/v1}
+    priority: 80
+    quota_class: local
+    parallel_slots: 1
+    queue_limit: 0
+    queue_timeout_seconds: 0
+    allow_agent_runtime: false
+    allow_code_execution: false
+    models:
+      - alias: local/deathstar-lfm3-omni-2b-q8
+        provider_model: deathstar-lfm3-omni-2b-q8-rx480
+        capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification, hermes_worker]
+        context_window: 8192
 
   - name: lmstudio-x1-370
     type: lmstudio

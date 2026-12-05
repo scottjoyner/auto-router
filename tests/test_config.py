@@ -355,3 +355,70 @@ def test_project_live_models_refreshes_lookup_after_repeated_projection(tmp_path
         ],
     )
     assert context.model_for("second-live-model") is not None
+
+
+def test_deathstar_lfm3_omni_q8_is_a_bounded_llama_cpp_provider(monkeypatch) -> None:
+    from auto_router.providers import OpenAICompatibleProvider, build_provider
+
+    monkeypatch.delenv("DEATHSTAR_LFM3_OMNI_Q8_BASE_URL", raising=False)
+    config_path = Path(__file__).resolve().parents[1] / "config" / "providers.yaml"
+    registry = load_provider_registry(config_path)
+    provider = next(p for p in registry.providers if p.name == "llama-cpp-deathstar-omni-q8")
+    model = next(m for m in provider.models if m.alias == "local/deathstar-lfm3-omni-2b-q8")
+
+    assert provider.type == "llama_cpp"
+    assert provider.node_id == "deathstar"
+    assert provider.runtime_instance_id == "deathstar-rx480-lfm3-omni-2b-q8-1236"
+    assert provider.runtime_kind == "llama.cpp"
+    assert provider.runtime_version.startswith("0.7.0-dev")
+    assert provider.base_url == "http://100.78.106.121:1236/v1"
+    assert provider.parallel_slots == 1
+    assert provider.queue_limit == 0
+    assert provider.queue_timeout_seconds == 0
+    assert provider.allow_agent_runtime is False
+    assert provider.allow_code_execution is False
+    assert model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
+    assert model.context_window == 8192
+    assert {"chat", "low_latency", "local_only"}.issubset(model.capabilities)
+    assert isinstance(build_provider(provider), OpenAICompatibleProvider)
+
+    legacy = next(p for p in registry.providers if p.name == "lmstudio-deathstar")
+    assert legacy.enabled is False
+
+
+def test_deathstar_context_selects_q8_and_blocks_legacy_lmstudio() -> None:
+    import yaml
+
+    context_path = Path(__file__).resolve().parents[1] / "config" / "context.yaml"
+    context = yaml.safe_load(context_path.read_text(encoding="utf-8"))
+    node = next(n for n in context["nodes"] if n["node_id"] == "deathstar")
+    q8_service = next(s for s in node["services"] if s["service_id"] == "deathstar.lfm3.omni.q8")
+    assert q8_service["url"] == "http://100.78.106.121:1236/v1"
+    assert q8_service["status"] == "online"
+    assert "8192 context" in q8_service["detail"]
+    providers = {p["provider"]: p for p in context["providers"]}
+    assert providers["lmstudio-deathstar"]["blocked"] is True
+    assert providers["llama-cpp-deathstar-omni-q8"]["blocked"] is False
+
+
+def test_deathstar_q8_is_first_for_local_low_latency_requests() -> None:
+    from auto_router.config import load_agent_worker_registry, load_context_snapshot
+    from auto_router.models import RouterRequest
+    from auto_router.policy import PolicyEngine
+
+    root = Path(__file__).resolve().parents[1]
+    providers = load_provider_registry(root / "config" / "providers.yaml")
+    policies = load_policy_registry(root / "config" / "policies.yaml")
+    agents = load_agent_worker_registry(root / "config" / "agent_workers.yaml")
+    context = load_context_snapshot(root / "config" / "context.yaml", providers, agents)
+    engine = PolicyEngine(providers, policies, "interactive_balanced", context)
+    request = RouterRequest(
+        request_id="deathstar-q8-low-latency-policy-test",
+        route="chat_completions",
+        local_only=True,
+        required_capabilities={"chat", "low_latency"},
+    )
+
+    plan = engine.plan(request)
+    assert plan.stages[0].candidates[0].provider.name == "llama-cpp-deathstar-omni-q8"
+    assert plan.stages[0].candidates[0].model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
