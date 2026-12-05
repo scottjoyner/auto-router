@@ -15,7 +15,7 @@ import re
 import time
 from typing import Callable
 
-from .bound_attempt_broker import BoundReceipt, PreparedProviderRequest
+from .bound_attempt_broker import BoundAttemptClient, BoundReceipt, PreparedProviderRequest
 from .attempt_broker import _unique_object
 
 
@@ -50,6 +50,7 @@ class BoundLoopGateway:
                 or not isinstance(target.artifact_sha256,str)
                 or not re.fullmatch(r"[0-9a-f]{64}",target.artifact_sha256)
                 or type(target.qualified_context_tokens) is not int or target.qualified_context_tokens<1
+                or not isinstance(reservation_client,BoundAttemptClient) or reservation_client._role != "reserve"
                 or not all(callable(v) for v in (authorize,count_tokens,owner_dispatch,verify_terminal))):
             raise ValueError("invalid bound loop gateway configuration")
         self.target=target
@@ -58,6 +59,21 @@ class BoundLoopGateway:
         self.count_tokens=count_tokens
         self.owner_dispatch=owner_dispatch
         self.verify_terminal=verify_terminal
+
+    def __call__(self, executor_token, model, payload, timeout_seconds, correlation_id, round_index):
+        """Synchronous worker adapter for AssistX's claimed-loop contract."""
+        if getattr(model,"provider_model",None)!=self.target.provider_model:
+            raise LoopGatewayHold("provider model binding mismatch")
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise LoopGatewayHold("use async execute from an event loop")
+        return asyncio.run(self.execute(executor_token=executor_token,
+            model_handle=model.binding.model_handle,router_alias=model.router_alias,
+            payload=payload,timeout_seconds=timeout_seconds,correlation_id=correlation_id,
+            round_index=round_index))
 
     async def execute(self, *, executor_token, model_handle, router_alias,
                       payload, timeout_seconds, correlation_id, round_index):
@@ -97,15 +113,16 @@ class BoundLoopGateway:
                 route="chat_completions",payload=payload)
             # Count the exact provider request bytes with the qualified serving
             # tokenizer, including its real chat template.
+            output_tokens=json.loads(prepared.body)["max_tokens"]
             input_tokens=self.count_tokens(target,prepared.body)
             if (type(input_tokens) is not int or input_tokens<1
-                    or input_tokens+payload["max_tokens"]>target.qualified_context_tokens):
+                    or input_tokens+output_tokens>target.qualified_context_tokens):
                 raise LoopGatewayHold("qualified context exceeded")
             current()
             async with asyncio.timeout(max(0,deadline-time.monotonic())):
                 reserved=await self.reservation_client.submit(executor_token=executor_token,
                     request_id=request_id,model=target.router_alias,input_tokens=input_tokens,
-                    output_tokens=payload["max_tokens"],prepared=prepared)
+                    output_tokens=output_tokens,prepared=prepared)
                 if not matches(reserved,"reserved"):
                     raise LoopGatewayHold("bound reservation mismatch")
                 current()
