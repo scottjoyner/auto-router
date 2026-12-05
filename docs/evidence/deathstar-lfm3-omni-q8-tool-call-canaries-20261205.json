@@ -47,5 +47,16 @@
     "These probes establish tool-call formatting and refusal behavior only; they are not a task-family quality-floor benchmark.",
     "The provider therefore does not advertise tool_use or hermes_worker and remains allow_agent_runtime=false and allow_code_execution=false.",
     "Tool effects remain subject to separate signed execution authorization."
-  ]
+  ],
+  "mmproj_artifact_sha256": "8a25f9d1931244429de404fccacfb7fb933970a36aa5688d2f5069f29c6b27b1",
+  "runtime_binary_sha256": "eaacc629fb500559004ed1cf1b468bedecd8705fb445ff14ed4daa4c88b63293",
+  "runtime_binary": "/home/scott/lfm3-research/build-vulkan/bin/llama-server",
+  "runtime_config": {
+    "device": "Vulkan0",
+    "port": 1236,
+    "context_tokens": 8192,
+    "parallel_slots": 1,
+    "reasoning": "off",
+    "host_bind": "0.0.0.0"
+  }
 }
