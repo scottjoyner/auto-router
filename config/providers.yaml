@@ -8,25 +8,21 @@ providers:
     type: lmstudio
     node_id: xwing
     enabled: true
-    base_url: ${LMSTUDIO_XWING_BASE_URL:-http://xwing.tailcb8954.ts.net:1234/v1}
-    # Optional owner-only credential path for a future coordinated native-auth cutover.
-    # Blank by default: preserves current behavior until operator provisions a token.
-    # When set, missing/unsafe file fails closed (no anonymous fallback).
+    base_url: ${LMSTUDIO_XWING_BASE_URL:-http://100.108.99.47:1234/v1}
     api_key_file: ${LMSTUDIO_XWING_API_KEY_FILE:-}
     priority: 90
     quota_class: local
+    runtime_instance_id: xwing-lmstudio-inkling-20261205
+    parallel_slots: 1
+    queue_limit: 0
+    queue_timeout_seconds: 0
+    allow_agent_runtime: false
+    allow_code_execution: false
     models:
-      - alias: local/ornith-1.5-35b
-        provider_model: ornith-1.5-35b-a3b-apex-mtp
-        capabilities: [chat, streaming, code, json, local_only, hermes_worker]
+      - alias: local/xwing-inkling-2-mini
+        provider_model: thinkingmachines/inkling-2-mini
+        capabilities: [chat, local_only, reasoning]
         context_window: 32768
-      - alias: local/nomic-embed-text-v1.5
-        provider_model: text-embedding-nomic-embed-text-v1.5
-        # "embeddings" satisfies the /v1/embeddings required_capabilities filter
-        # added by the /v1/embeddings route; "embed"/"embedding" are what
-        # policy._capability_tier buckets on for modality.
-        capabilities: [embeddings, embed, embedding, local_only]
-        context_window: 8192
 
 
   # Ternary Bonsai 2 27B (PTQ1_0) on xwing, served by the PrismML llama.cpp fork.
