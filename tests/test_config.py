@@ -67,7 +67,9 @@ def test_deathstar_lfm3_omni_q8_is_a_bounded_llama_cpp_provider() -> None:
     assert model.artifact_fingerprint == "sha256:59118f661eaacb93d204723d76355b53347f0940b508c11412f6290fd49158d4"
     assert model.quantization == "Q8_0"
     assert model.context_window == 8192
-    assert {"chat", "low_latency", "local_only", "tool_use"}.issubset(model.capabilities)
+    assert {"chat", "low_latency", "local_only", "classification"}.issubset(model.capabilities)
+    assert "tool_use" not in model.capabilities
+    assert "hermes_worker" not in model.capabilities
     assert isinstance(build_provider(provider), OpenAICompatibleProvider)
 
 
