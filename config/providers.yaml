@@ -77,9 +77,12 @@ providers:
     node_id: deathstar
     runtime_instance_id: deathstar-rx480-lfm3-omni-2b-q8-1236
     runtime_kind: llama.cpp
+    runtime_version: "0.7.0-dev (build 0, commit unknown)"
     headless: true
     enabled: true
     base_url: ${DEATHSTAR_LFM3_OMNI_Q8_BASE_URL:-http://100.78.106.121:1236/v1}
+    access_urls:
+      - http://100.78.106.121:1236/v1
     priority: 80
     quota_class: local
     parallel_slots: 1
@@ -90,6 +93,9 @@ providers:
     models:
       - alias: local/deathstar-lfm3-omni-2b-q8
         provider_model: deathstar-lfm3-omni-2b-q8-rx480
+        model_instance_id: deathstar-rx480-lfm3-omni-2b-q8-20261205
+        artifact_fingerprint: sha256:59118f661eaacb93d204723d76355b53347f0940b508c11412f6290fd49158d4
+        quantization: Q8_0
         capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification, tool_use, hermes_worker]
         context_window: 8192
 

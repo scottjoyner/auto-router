@@ -53,15 +53,21 @@ def test_deathstar_lfm3_omni_q8_is_a_bounded_llama_cpp_provider() -> None:
     assert provider.node_id == "deathstar"
     assert provider.runtime_instance_id == "deathstar-rx480-lfm3-omni-2b-q8-1236"
     assert provider.runtime_kind == "llama.cpp"
+    assert provider.runtime_version == "0.7.0-dev (build 0, commit unknown)"
+    assert provider.headless is True
     assert provider.base_url == "http://100.78.106.121:1236/v1"
+    assert provider.access_urls == ["http://100.78.106.121:1236/v1"]
     assert provider.parallel_slots == 1
     assert provider.queue_limit == 0
     assert provider.queue_timeout_seconds == 0
     assert provider.allow_agent_runtime is False
     assert provider.allow_code_execution is False
     assert model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
+    assert model.model_instance_id == "deathstar-rx480-lfm3-omni-2b-q8-20261205"
+    assert model.artifact_fingerprint == "sha256:59118f661eaacb93d204723d76355b53347f0940b508c11412f6290fd49158d4"
+    assert model.quantization == "Q8_0"
     assert model.context_window == 8192
-    assert {"chat", "low_latency", "local_only"}.issubset(model.capabilities)
+    assert {"chat", "low_latency", "local_only", "tool_use"}.issubset(model.capabilities)
     assert isinstance(build_provider(provider), OpenAICompatibleProvider)
 
 
@@ -80,7 +86,7 @@ def test_deathstar_context_selects_q8_and_blocks_legacy_lmstudio() -> None:
     assert providers["llama-cpp-deathstar-omni-q8"]["blocked"] is False
 
 
-def test_deathstar_q8_is_first_for_local_low_latency_requests() -> None:
+def test_deathstar_q8_explicit_alias_routes_directly_to_the_verified_baseline() -> None:
     from auto_router.config import load_agent_worker_registry, load_context_snapshot
     from auto_router.models import RouterRequest
     from auto_router.policy import PolicyEngine
@@ -92,15 +98,41 @@ def test_deathstar_q8_is_first_for_local_low_latency_requests() -> None:
     context = load_context_snapshot(root / "config" / "context.yaml", providers, agents)
     engine = PolicyEngine(providers, policies, "interactive_balanced", context)
     request = RouterRequest(
-        request_id="deathstar-q8-low-latency-policy-test",
+        request_id="deathstar-q8-explicit-baseline-route",
+        route="chat_completions",
+        model="local/deathstar-lfm3-omni-2b-q8",
+        local_only=True,
+        required_capabilities={"chat"},
+    )
+
+    plan = engine.plan(request)
+    assert plan.profile_name == "exact_model"
+    assert plan.stages[0].candidates[0].provider.name == "llama-cpp-deathstar-omni-q8"
+    assert plan.stages[0].candidates[0].model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
+
+
+def test_deathstar_q8_has_best_policy_score_for_local_low_latency_requests() -> None:
+    from auto_router.config import load_agent_worker_registry, load_context_snapshot
+    from auto_router.models import RouterRequest
+    from auto_router.policy import PolicyEngine
+
+    root = Path(__file__).resolve().parents[1]
+    providers = load_provider_registry(root / "config" / "providers.yaml")
+    policies = load_policy_registry(root / "config" / "policies.yaml")
+    agents = load_agent_worker_registry(root / "config" / "agent_workers.yaml")
+    context = load_context_snapshot(root / "config" / "context.yaml", providers, agents)
+    engine = PolicyEngine(providers, policies, "interactive_balanced", context)
+    request = RouterRequest(
+        request_id="deathstar-q8-low-latency-policy-score",
         route="chat_completions",
         local_only=True,
         required_capabilities={"chat", "low_latency"},
     )
 
     plan = engine.plan(request)
-    assert plan.stages[0].candidates[0].provider.name == "llama-cpp-deathstar-omni-q8"
-    assert plan.stages[0].candidates[0].model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
+    q8 = next(c for c in plan.stages[0].candidates if c.provider.name == "llama-cpp-deathstar-omni-q8")
+    assert q8.model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
+    assert q8.score == min(c.score for c in plan.stages[0].candidates)
 
 
 def test_load_policy_registry(tmp_path: Path) -> None:
