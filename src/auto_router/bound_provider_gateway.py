@@ -20,6 +20,7 @@ import httpx
 from .attempt_broker import _unique_object
 from .bound_attempt_broker import BoundAttemptClient, BoundReceipt, PreparedProviderRequest
 from .bound_tool_proposals import ToolProposalPolicy, reject_unsolicited_tools
+from .tool_handoff_publication import SignedToolPublisher
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
@@ -73,7 +74,8 @@ class BoundProviderGateway:
     def __init__(self, *, target: ProviderTarget, consume_client: BoundAttemptClient,
                  authority: Authority, timeout_seconds: float = 60,
                  transport: httpx.AsyncBaseTransport | None = None,
-                 tool_policy: ToolProposalPolicy | None = None):
+                 tool_policy: ToolProposalPolicy | None = None,
+                 tool_publisher: SignedToolPublisher | None = None):
         if not callable(authority) or not 0 < timeout_seconds <= 300:
             raise ValueError("independent_dispatch_authority_required")
         self._target = target
@@ -82,6 +84,7 @@ class BoundProviderGateway:
         self._timeout = timeout_seconds
         self._transport = transport
         self._tool_policy = tool_policy
+        self._tool_publisher = tool_publisher
 
     def _validate(self, intent: DispatchIntent) -> tuple[str, ...]:
         binding = intent.prepared.binding
@@ -107,6 +110,8 @@ class BoundProviderGateway:
         if "tools" in payload:
             if self._tool_policy is None:
                 raise DispatchHold("unsupported_provider_request")
+            if self._tool_publisher is None:
+                raise DispatchHold("tool_publication_required")
             try:
                 return self._tool_policy.requested(payload)
             except Exception:
@@ -148,6 +153,11 @@ class BoundProviderGateway:
                 else:
                     reject_unsolicited_tools(result)
                 await self._assert_authority(lease, intent, names)
+                if names and result["choices"][0]["message"].get("tool_calls"):
+                    if self._tool_publisher is None or self._tool_policy is None:
+                        raise DispatchHold("tool_publication_required")
+                    await self._tool_publisher.publish(intent, result, self._tool_policy)
+                    await self._assert_authority(lease, intent, names)
                 return result
         except DispatchHold:
             raise
