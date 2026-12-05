@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import time
+from datetime import datetime, timezone
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -55,9 +55,13 @@ def _build_canonical_envelope(event: dict[str, Any]) -> dict[str, Any]:
     route_id = payload.get("route_id")
 
     occurred_at = event.get("created_at")
-    if isinstance(occurred_at, (int, float)):
-        from datetime import datetime, timezone
+    if type(occurred_at) in (int, float):
         occurred_at = datetime.fromtimestamp(occurred_at, tz=timezone.utc).isoformat()
+    if not isinstance(occurred_at, str):
+        raise ValueError("missing event occurrence")
+    stamp = datetime.fromisoformat(occurred_at.replace("Z", "+00:00"))
+    if stamp.tzinfo is None or stamp.utcoffset() is None:
+        raise ValueError("event occurrence requires timezone")
 
     subject: dict[str, str] = {"kind": "task", "id": task_id} if task_id else {"kind": "event", "id": event["event_id"]}
 
@@ -81,7 +85,7 @@ def _build_canonical_envelope(event: dict[str, Any]) -> dict[str, Any]:
         "source_repo": "auto-router",
         "source_service": event.get("source_service", "auto-router"),
         "node_id": str(node_id),
-        "occurred_at": occurred_at or int(time.time()),
+        "occurred_at": occurred_at,
         "idempotency_key": event["idempotency_key"],
         "schema_version": SCHEMA_VERSION,
         "subject": subject,
@@ -148,12 +152,20 @@ class AssistXEventDispatcher:
         results: list[DispatchResult] = []
         async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
             for event in events:
-                results.append(await self._dispatch_one(client, event))
+                result = await self._dispatch_one(client, event)
+                results.append(result)
+                if result.status_code in {401, 403}:
+                    break
         return results
 
     async def _dispatch_one(self, client: httpx.AsyncClient, event: dict[str, Any]) -> DispatchResult:
         event_id = str(event["event_id"])
-        envelope = _build_canonical_envelope(event)
+        try:
+            envelope = _build_canonical_envelope(event)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
+            error = "Invalid stored event envelope"
+            self.outbox.mark_failed(event_id, error, retry=False)
+            return DispatchResult(event_id=event_id, status="dead_letter", delivered=False, retry=False, error=error)
         try:
             response = await client.post(
                 str(self.sink_url),
@@ -188,6 +200,16 @@ class AssistXEventDispatcher:
             )
 
         if 200 <= response.status_code < 300:
+            # HTTP success alone is not a canonical acceptance receipt.
+            try:
+                ack = response.json()
+            except (ValueError, UnicodeError):
+                ack = None
+            if not isinstance(ack, dict) or ack.get("accepted") is not True or ack.get("event_id") != event_id:
+                retry = int(event.get("attempts") or 0) + 1 < self.max_attempts
+                error = "AssistX acceptance receipt missing or mismatched"
+                self.outbox.mark_failed(event_id, error, retry=retry)
+                return DispatchResult(event_id=event_id, status="retry" if retry else "dead_letter", delivered=False, retry=retry, error=error, status_code=response.status_code)
             self.outbox.mark_delivered(event_id)
             return DispatchResult(
                 event_id=event_id,
@@ -197,8 +219,9 @@ class AssistXEventDispatcher:
                 status_code=response.status_code,
             )
 
-        # AssistX uses 409 for an idempotency-key/payload conflict. It is not
-        # proof of successful duplicate delivery; only a 2xx response is accepted.
+        if response.status_code in {401, 403}:
+            return DispatchResult(event_id=event_id, status="auth_hold", delivered=False, retry=True, error="AssistX authentication rejected", status_code=response.status_code)
+
         retry = response.status_code in {408, 425, 429, 500, 502, 503, 504}
         if int(event.get("attempts") or 0) + 1 >= self.max_attempts:
             retry = False

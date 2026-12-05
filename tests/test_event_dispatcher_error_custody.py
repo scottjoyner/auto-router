@@ -58,7 +58,7 @@ def make_outbox(tmp_path):
 
 
 @pytest.mark.parametrize("status,expected", [
-    (400, "dead_letter"), (401, "dead_letter"), (403, "dead_letter"), (409, "dead_letter"),
+    (400, "dead_letter"), (401, "auth_hold"), (403, "auth_hold"), (409, "dead_letter"),
     (429, "retry"), (500, "retry"), (503, "retry"),
 ])
 def test_http_error_redacted_in_memory_and_persisted_outbox(
@@ -80,13 +80,19 @@ def test_http_error_redacted_in_memory_and_persisted_outbox(
     result = results[0]
     assert result.event_id == eid
     assert result.status == expected
-    assert result.retry == (expected == "retry")
+    assert result.retry == (expected in ("retry", "auth_hold"))
     assert result.status_code == status
-    assert result.error == f"AssistX returned HTTP {status}"
     assert CANARY not in str(result.to_dict())
     persisted = outbox.recent(limit=2)[0]
-    assert persisted["last_error"] == f"AssistX returned HTTP {status}"
-    assert persisted["status"] == expected
+    if expected == "auth_hold":
+        assert result.error == "AssistX authentication rejected"
+        assert persisted["last_error"] is None
+        assert persisted["status"] == "pending"
+        assert persisted["attempts"] == 0
+    else:
+        assert result.error == f"AssistX returned HTTP {status}"
+        assert persisted["last_error"] == result.error
+        assert persisted["status"] == expected
     assert CANARY not in str(persisted)
 
 
