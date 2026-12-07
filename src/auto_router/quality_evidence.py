@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any, Iterable
@@ -30,8 +31,18 @@ def outcome_quality(payload: dict[str, Any]) -> tuple[float, list[str]]:
     metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
     reasons: list[str] = []
     explicit = metadata.get("quality_score")
+    numeric_score = None
     if explicit is not None:
-        score = max(0.0, min(1.0, float(explicit)))
+        try:
+            candidate = float(explicit)
+            if math.isfinite(candidate):
+                numeric_score = candidate
+        except (TypeError, ValueError, OverflowError):
+            pass
+        if numeric_score is None:
+            reasons.append("invalid evaluator score")
+    if numeric_score is not None:
+        score = max(0.0, min(1.0, numeric_score))
         reasons.append("explicit evaluator score")
     else:
         score = 1.0 if payload.get("success") else 0.15
