@@ -59,11 +59,33 @@ def outcome_quality(payload: dict[str, Any]) -> tuple[float, list[str]]:
     elif metadata.get("user_accepted") is True:
         score = max(score, 0.9)
         reasons.append("user accepted")
-    repairs = int(metadata.get("repair_count") or len(payload.get("retry_path") or []))
+    fallback_repairs = len(payload.get("retry_path") or [])
+    try:
+        repairs = int(metadata.get("repair_count") or fallback_repairs)
+    except (TypeError, ValueError, OverflowError):
+        repairs = fallback_repairs
+    if repairs < 0:
+        repairs = fallback_repairs
     if repairs:
         score *= max(0.55, 1.0 - 0.1 * repairs)
         reasons.append(f"{repairs} repair attempts")
     return round(max(0.0, min(1.0, score)), 3), reasons
+
+
+def _latest_observation(rows):
+    candidates = []
+    for row in rows:
+        raw = row.get("created_at")
+        if not isinstance(raw, str):
+            continue
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            candidates.append((parsed, raw))
+        except (ValueError, OverflowError):
+            continue
+    return max(candidates, default=(None, None))[1]
 
 
 def aggregate_quality(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
@@ -92,10 +114,7 @@ def aggregate_quality(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
             "quality_score": round(sum(scores) / len(scores), 3),
             "sample_count": len(rows),
             "confidence": round(min(1.0, len(rows) / QUALITY_SAMPLE_TARGET), 3),
-            "last_observed_at": max(
-                (str(row["created_at"]) for row in rows if row.get("created_at")),
-                default=None,
-            ),
+            "last_observed_at": _latest_observation(rows),
             "source": "outcome-evaluator",
         })
     entries.sort(key=lambda row: (row["node_id"], row["model_id"], row["task_family"]))

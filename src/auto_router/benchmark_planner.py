@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -32,7 +33,11 @@ def build_benchmark_plan(
                 reasons.append("missing task-family evidence")
                 priority += 50
             else:
-                if float(row.get("confidence") or 0) < 0.5:
+                try:
+                    confidence = float(row.get("confidence") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    confidence = 0.0
+                if not math.isfinite(confidence) or confidence < 0.5:
                     reasons.append("low quality confidence")
                     priority += 30
                 observed = _parse_time(row.get("last_observed_at"))
