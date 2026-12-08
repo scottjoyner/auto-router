@@ -14,7 +14,14 @@ from typing import Any
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi.responses import JSONResponse
-from .owner_binding import OwnerBindingError, bound_principal, owner_binding_required
+from .owner_binding import (
+    OwnerBindingError, bound_principal, establish_verified_owner, owner_binding_required,
+)
+from .claim_fence import (
+    ExecutorClaimFenceError,
+    ExecutorClaimFenceUnavailable,
+    fetch_active_claim_status,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -277,7 +284,6 @@ class ExecutorInferenceAuthMiddleware:
                 raise ExecutorAuthError("caller-provided service identity is not authority")
 
             claims = decode_executor_token(bearer)
-            owner = bound_principal(scope, claims)
             model = str(payload.get("model") or "").strip()
             allowed_models = {str(item) for item in claims.get("allowed_model_aliases") or []}
             if not model or model not in allowed_models:
@@ -302,6 +308,20 @@ class ExecutorInferenceAuthMiddleware:
             token_generation = int(claims.get("projection_generation") or 0)
             if token_generation != int(current.generation):
                 raise ExecutorAuthError("executor token runtime projection generation is stale")
+            if owner_binding_required():
+                try:
+                    active_claim = await fetch_active_claim_status(claims, require_https=True)
+                    owner = establish_verified_owner(scope, claims, active_claim)
+                except ExecutorClaimFenceUnavailable as exc:
+                    await JSONResponse(
+                        status_code=503,
+                        content={"detail": "assistx_owner_authority_unavailable"},
+                    )(scope, replay, send)
+                    return
+                except ExecutorClaimFenceError as exc:
+                    raise ExecutorAuthError(str(exc)) from exc
+            else:
+                owner = bound_principal(scope, claims)
             # Strict multi-owner routing requires *one* externally governed,
             # monotonic attempt/spend authority shared by EVERY router replica.
             # This module has only an in-process _ATTEMPTS ledger: a restarted
