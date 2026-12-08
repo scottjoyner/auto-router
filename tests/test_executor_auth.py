@@ -9,6 +9,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from auto_router import executor_auth as executor_auth_module
 from auto_router.executor_auth import ExecutorInferenceAuthMiddleware, _encoded_receive
 
 
@@ -51,7 +52,7 @@ class _Generation:
         return True
 
 
-async def _invoke(app, token: str, payload: dict, *, verified_owner=None):
+async def _invoke(app, token: str, payload: dict, *, verified_owner=None, return_scope=False):
     sent = []
     captured = {}
     encoded = json.dumps(payload).encode()
@@ -94,7 +95,7 @@ async def _invoke(app, token: str, payload: dict, *, verified_owner=None):
         SimpleNamespace(runtime_projection_manager=SimpleNamespace(current=_Generation())),
     )
     await middleware(scope, receive, send)
-    return sent, captured
+    return (sent, captured, scope) if return_scope else (sent, captured)
 
 
 @pytest.mark.asyncio
@@ -292,28 +293,56 @@ async def test_executor_bounded_reader_refuses_nonbyte_chunks() -> None:
         await _read_body(receive, max_bytes=100)
 
 
+def _live_owner_claim(**overrides):
+    value = {
+        "active": True,
+        "task_id": "task-1",
+        "claim_id": "claim-1",
+        "agent_id": "hermes-test",
+        "projection_generation": 4,
+        "lease_expires_at_ts": int(time.time() * 1000) + 60_000,
+        "owner_issuer": "test-idp",
+        "owner_subject": "person-a",
+    }
+    value.update(overrides)
+    return value
+
+
+def _patch_live_owner(monkeypatch, **overrides):
+    async def lookup(_claims, *, require_https=False):
+        assert require_https is True
+        return _live_owner_claim(**overrides)
+    monkeypatch.setattr(executor_auth_module, "fetch_active_claim_status", lookup)
+
+
 @pytest.mark.asyncio
-async def test_strict_owner_fence_matches_signed_and_authenticated_principal(
+async def test_strict_owner_fence_establishes_principal_from_live_assistx_claim(
     signing_key, monkeypatch
 ):
     monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    _patch_live_owner(monkeypatch)
     claims = {"owner_issuer": "test-idp", "owner_subject": "person-a"}
-    principal = {**claims, "authenticated": True}
     request = {"model": "auto/code", "messages": [{"role": "user", "content": "test"}],
                "max_tokens": 2}
-    sent, body = await _invoke(
-        ExecutorInferenceAuthMiddleware, _token(signing_key, **claims),
-        request, verified_owner=principal
+    sent, body, scope = await _invoke(
+        ExecutorInferenceAuthMiddleware, _token(signing_key, **claims), request,
+        return_scope=True,
     )
-    # Validly signed and independently bound owner is necessary but NOT
-    # sufficient for safe multi-host spend. Local _ATTEMPTS is not an issuer.
+    # The live AssistX task claim now establishes ASGI principal. The separate
+    # shared-attempt authority is still absent, so no inference body is forwarded.
     assert sent[0]["status"] == 503
+    assert scope["state"]["verified_owner"] == {
+        "owner_issuer": "test-idp", "owner_subject": "person-a", "authenticated": True,
+    }
     assert not body
 
 
 @pytest.mark.asyncio
-async def test_strict_owner_fence_rejects_owner_switch(signing_key, monkeypatch):
+async def test_strict_owner_fence_rejects_conflicting_preexisting_principal(
+    signing_key, monkeypatch
+):
     monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    _patch_live_owner(monkeypatch)
     request = {"model": "auto/code", "messages": [{"role": "user", "content": "x"}],
                "max_tokens": 2}
     sent, forwarded = await _invoke(
@@ -328,8 +357,11 @@ async def test_strict_owner_fence_rejects_owner_switch(signing_key, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_strict_owner_fence_ignores_forged_payload_owner(signing_key, monkeypatch):
+async def test_strict_owner_fence_ignores_forged_payload_owner(
+    signing_key, monkeypatch
+):
     monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    _patch_live_owner(monkeypatch)
     request = {"model":"auto/code","messages":[{"role":"user","content":"x"}],
                "max_tokens":2,
                "metadata":{"verified_owner":{"owner_issuer":"test-idp",
@@ -340,8 +372,31 @@ async def test_strict_owner_fence_ignores_forged_payload_owner(signing_key, monk
         _token(signing_key, owner_issuer="test-idp", owner_subject="person-a"),
         request,
     )
-    assert sent[0]["status"] == 401
+    assert sent[0]["status"] == 503
     assert not forwarded
+
+
+@pytest.mark.asyncio
+async def test_strict_owner_fence_unavailable_assistx_fails_closed_before_local_attempt(
+    signing_key, monkeypatch
+):
+    from auto_router.claim_fence import ExecutorClaimFenceUnavailable
+    from auto_router import executor_auth
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    async def unavailable(*_args, **_kwargs):
+        raise ExecutorClaimFenceUnavailable("fixture unavailable")
+    monkeypatch.setattr(executor_auth, "fetch_active_claim_status", unavailable)
+    monkeypatch.setattr(executor_auth._ATTEMPTS, "acquire",
+                        lambda *args: pytest.fail("process-local ledger consulted"))
+    sent, forwarded = await _invoke(
+        ExecutorInferenceAuthMiddleware,
+        _token(signing_key, owner_issuer="test-idp", owner_subject="person-a"),
+        {"model": "auto/code", "messages": [{"role": "user", "content": "x"}],
+         "max_tokens": 2},
+    )
+    assert sent[0]["status"] == 503
+    assert not forwarded
+    assert b"assistx_owner_authority_unavailable" in sent[1]["body"]
 
 
 @pytest.mark.asyncio
@@ -409,7 +464,8 @@ async def test_strict_owner_no_local_or_environment_override_of_shared_spend(
 ):
     from auto_router import executor_auth
     monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
-    for key, value in fake_authority.items():
+    _patch_live_owner(monkeypatch)
+    for key, value in fake_authority.items()
         monkeypatch.setenv(key, value)
     # Would be a real local accounting side effect. Never consume it when
     # global resource authority is unverified.
@@ -433,6 +489,7 @@ async def test_strict_owner_wrong_principal_still_denied_before_global_hold(
     signing_key, monkeypatch,
 ):
     monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    _patch_live_owner(monkeypatch, owner_issuer="idp", owner_subject="person-a")
     sent, forwarded = await _invoke(
         ExecutorInferenceAuthMiddleware,
         _token(signing_key, owner_issuer="idp", owner_subject="person-a"),
