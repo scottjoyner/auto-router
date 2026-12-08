@@ -312,7 +312,7 @@ class ExecutorInferenceAuthMiddleware:
                 try:
                     active_claim = await fetch_active_claim_status(claims, require_https=True)
                     owner = establish_verified_owner(scope, claims, active_claim)
-                except ExecutorClaimFenceUnavailable as exc:
+                except ExecutorClaimFenceUnavailable:
                     await JSONResponse(
                         status_code=503,
                         content={"detail": "assistx_owner_authority_unavailable"},
