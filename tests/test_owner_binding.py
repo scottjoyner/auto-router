@@ -112,14 +112,17 @@ class _Response:
 
 
 @pytest.mark.asyncio
-async def test_predispatch_claim_fence_rejects_owner_change(monkeypatch):
+async def test_predispatch_claim_fence_rejects_owner_change(monkeypatch, tmp_path):
     class _Client:
         def __init__(self,**kwargs):pass
         async def __aenter__(self):return self
         async def __aexit__(self,*args):return False
         async def get(self,*args,**kwargs):return _Response(_signed("person-b"))
     monkeypatch.setattr(claim_fence.httpx,"AsyncClient",_Client)
-    monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_CLAIM_STATUS_URL","http://assistx.test")
+    ca = tmp_path / "assistx-ca.pem"
+    ca.write_text("test-ca-only\\n")
+    monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_CLAIM_STATUS_URL","https://assistx.test")
+    monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_CLAIM_CA_FILE", str(ca))
     monkeypatch.setenv("AUTO_ROUTER_ASSISTX_EXECUTOR_SERVICE_TOKEN","fake-unit-token")
     req=SimpleNamespace(metadata={"assistx_executor":{
         "task_id":"task-1","claim_id":"claim-1","agent_id":"agent-1",
