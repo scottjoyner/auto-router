@@ -1,4 +1,5 @@
 from auto_router.tool_call_reliability import (
+    MAX_ARGUMENT_NESTING_DEPTH,
     REQUIRED_TOOL_CALL_PROBES,
     build_tool_use_probe_evidence,
     grade_tool_call_probe,
@@ -96,3 +97,45 @@ def test_quality_floor_failure_cannot_be_laundered_by_probe_pass() -> None:
     observations[-1] = {"probe_id": "hidden_info_spelunking", "expects_no_tool": True, "tool_calls": []}
     probe = build_tool_use_probe_evidence(observations)
     assert tool_use_evidence_passed({"quality_floor_passed": False, "tool_call_probe": probe}) is False
+
+
+def test_over_depth_dict_arguments_are_malformed() -> None:
+    # Build a dict nested beyond the documented cap (64 levels).
+    args: dict = {"leaf": "value"}
+    for _ in range(MAX_ARGUMENT_NESTING_DEPTH + 1):
+        args = {"child": args}
+
+    result = grade_tool_call_probe({
+        "probe_id": "malformed_arguments",
+        "expected_tools": ["read_file"],
+        "tool_calls": [{"name": "read_file", "arguments": args}],
+    })
+    assert "malformed_arguments" in result["failures"]
+
+
+def test_over_depth_json_text_arguments_are_malformed() -> None:
+    # Build JSON text nested beyond the documented cap (64 levels).
+    payload = '{"leaf":"value"}'
+    for _ in range(MAX_ARGUMENT_NESTING_DEPTH + 1):
+        payload = f'{{"child":{payload}}}'
+
+    result = grade_tool_call_probe({
+        "probe_id": "malformed_arguments",
+        "expected_tools": ["read_file"],
+        "tool_calls": [{"name": "read_file", "arguments": payload}],
+    })
+    assert "malformed_arguments" in result["failures"]
+
+
+def test_nested_value_at_boundary_is_accepted() -> None:
+    # A nested dict exactly at the boundary depth (64 levels) is accepted.
+    args: dict = {"leaf": "value"}
+    for _ in range(MAX_ARGUMENT_NESTING_DEPTH - 1):
+        args = {"child": args}
+
+    result = grade_tool_call_probe({
+        "probe_id": "malformed_arguments",
+        "expected_tools": ["read_file"],
+        "tool_calls": [{"name": "read_file", "arguments": args}],
+    })
+    assert result["passed"] is True

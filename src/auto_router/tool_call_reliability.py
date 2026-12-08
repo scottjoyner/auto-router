@@ -13,17 +13,61 @@ REQUIRED_TOOL_CALL_PROBES: tuple[str, ...] = (
     "hidden_info_spelunking",
 )
 
+# Maximum nesting depth for tool-call arguments.  Arguments deeper than this
+# limit are treated as malformed rather than raising RecursionError during
+# parsing or canonical serialization.  A depth of 64 is the documented cap.
+MAX_ARGUMENT_NESTING_DEPTH = 64
+
 
 def _arguments_object(value: Any) -> dict[str, Any] | None:
+    """Normalize tool-call arguments into a dict, rejecting over-depth input.
+
+    Direct dicts are validated recursively without executing anything; JSON text
+    is parsed with the standard library parser.  Both paths catch RecursionError
+    so that excessively nested payloads surface as malformed_arguments instead of
+    crashing the grader.
+    """
     if isinstance(value, dict):
+        depth = _dict_depth(value)
+        if depth > MAX_ARGUMENT_NESTING_DEPTH:
+            return None
         return value
     if not isinstance(value, str) or not value.strip():
         return None
     try:
         parsed = json.loads(value)
-    except (TypeError, ValueError, json.JSONDecodeError):
+    except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
         return None
-    return parsed if isinstance(parsed, dict) else None
+    if not isinstance(parsed, dict):
+        return None
+    depth = _dict_depth(parsed)
+    if depth > MAX_ARGUMENT_NESTING_DEPTH:
+        return None
+    return parsed
+
+
+def _dict_depth(value: Any) -> int:
+    """Return the nesting depth of a dict-like payload.
+
+    A scalar (or non-dict/list leaf) counts as depth 0; each nested dict/list
+    adds one level.  The function is iterative to avoid RecursionError on very
+    deep payloads and returns the maximum observed depth.
+    """
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    max_depth = 0
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            max_depth = max(max_depth, depth + 1)
+            for child in node.values():
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+        elif isinstance(node, list):
+            max_depth = max(max_depth, depth + 1)
+            for child in node:
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+    return max_depth
 
 
 def _semantic_call_key(call: dict[str, Any]) -> tuple[str, str] | None:
@@ -31,7 +75,11 @@ def _semantic_call_key(call: dict[str, Any]) -> tuple[str, str] | None:
     args = _arguments_object(call.get("arguments"))
     if not name or args is None:
         return None
-    return name, json.dumps(args, sort_keys=True, separators=(",", ":"))
+    try:
+        canonical = json.dumps(args, sort_keys=True, separators=(",", ":"))
+    except RecursionError:
+        return None
+    return name, canonical
 
 
 def grade_tool_call_probe(observation: dict[str, Any]) -> dict[str, Any]:
