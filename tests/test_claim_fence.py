@@ -6,7 +6,12 @@ from types import SimpleNamespace
 import pytest
 
 from auto_router import claim_fence
-from auto_router.claim_fence import ExecutorClaimFenceError, assert_executor_claim_current
+from auto_router.claim_fence import (
+    ExecutorClaimFenceError,
+    ExecutorClaimFenceUnavailable,
+    assert_executor_claim_current,
+    fetch_active_claim_status,
+)
 
 
 class _Projection:
@@ -32,6 +37,7 @@ class _Client:
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
+        type(self).last_kwargs = kwargs
 
     async def __aenter__(self):
         return self
@@ -40,7 +46,7 @@ class _Client:
         return False
 
     async def get(self, url, headers=None):
-        type(self).observed = {"url": url, "headers": headers}
+        type(self).observed = {"url": url, "headers": headers, "kwargs": type(self).last_kwargs}
         return type(self).response
 
 
@@ -79,6 +85,7 @@ def configured(monkeypatch):
     )
     monkeypatch.setattr(claim_fence.httpx, "AsyncClient", _Client)
     _Client.observed = {}
+    _Client.last_kwargs = {}
 
 
 @pytest.mark.asyncio
@@ -164,3 +171,72 @@ async def test_forged_service_metadata_denied_even_with_executor_claim():
 async def test_missing_executor_lineage_fails_closed():
     with pytest.raises(ExecutorClaimFenceError, match="lineage is missing"):
         await assert_executor_claim_current(_request(), _state())
+
+
+@pytest.mark.asyncio
+async def test_strict_owner_lookup_uses_pinned_https_without_proxy_or_redirects(
+    monkeypatch, tmp_path,
+):
+    ca = tmp_path / "assistx-ca.pem"
+    ca.write_text("test-ca-only\\n")
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_CLAIM_STATUS_URL", "https://assistx.test")
+    monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_CLAIM_CA_FILE", str(ca))
+    _Client.response = _Response(200, _active_payload(
+        owner_issuer="tailscale", owner_subject="agent@example.invalid"
+    ))
+    payload = await fetch_active_claim_status({
+        "task_id": "task-1", "claim_id": "claim-1", "agent_id": "hermes-test",
+        "projection_generation": 9, "owner_issuer": "tailscale",
+        "owner_subject": "agent@example.invalid",
+    }, require_https=True)
+    assert payload["owner_subject"] == "agent@example.invalid"
+    assert _Client.observed["url"].startswith("https://assistx.test/")
+    assert _Client.observed["kwargs"]["verify"] == str(ca)
+    assert _Client.observed["kwargs"]["trust_env"] is False
+    assert _Client.observed["kwargs"]["follow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_strict_owner_lookup_rejects_http_and_missing_ca_before_network(monkeypatch):
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_CLAIM_STATUS_URL", "http://assistx.test")
+    monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_CLAIM_CA_FILE", "/not/used/ca.pem")
+    with pytest.raises(ExecutorClaimFenceUnavailable, match="requires HTTPS"):
+        await fetch_active_claim_status({
+            "task_id": "task-1", "claim_id": "claim-1", "agent_id": "hermes-test",
+            "projection_generation": 9,
+        }, require_https=True)
+    assert _Client.observed == {}
+    monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_CLAIM_STATUS_URL", "https://assistx.test")
+    monkeypatch.delenv("AUTO_ROUTER_EXECUTOR_CLAIM_CA_FILE")
+    with pytest.raises(ExecutorClaimFenceUnavailable, match="pinned AssistX CA"):
+        await fetch_active_claim_status({
+            "task_id": "task-1", "claim_id": "claim-1", "agent_id": "hermes-test",
+            "projection_generation": 9,
+        }, require_https=True)
+    assert _Client.observed == {}
+
+
+@pytest.mark.asyncio
+async def test_strict_owner_lookup_rejects_redirect_and_live_owner_mismatch(
+    monkeypatch, tmp_path,
+):
+    ca = tmp_path / "assistx-ca.pem"
+    ca.write_text("test-ca-only\\n")
+    monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
+    monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_CLAIM_STATUS_URL", "https://assistx.test")
+    monkeypatch.setenv("AUTO_ROUTER_EXECUTOR_CLAIM_CA_FILE", str(ca))
+    identity = {
+        "task_id": "task-1", "claim_id": "claim-1", "agent_id": "hermes-test",
+        "projection_generation": 9, "owner_issuer": "tailscale",
+        "owner_subject": "alice@example.invalid",
+    }
+    _Client.response = _Response(302, {"active": True})
+    with pytest.raises(ExecutorClaimFenceUnavailable, match="HTTP 302"):
+        await fetch_active_claim_status(identity, require_https=True)
+    _Client.response = _Response(200, _active_payload(
+        owner_issuer="tailscale", owner_subject="bob@example.invalid"
+    ))
+    with pytest.raises(ExecutorClaimFenceError, match="owner no longer matches"):
+        await fetch_active_claim_status(identity, require_https=True)
