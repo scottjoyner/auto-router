@@ -465,7 +465,7 @@ async def test_strict_owner_no_local_or_environment_override_of_shared_spend(
     from auto_router import executor_auth
     monkeypatch.setenv("AUTO_ROUTER_REQUIRE_OWNER_BINDING", "true")
     _patch_live_owner(monkeypatch)
-    for key, value in fake_authority.items()
+    for key, value in fake_authority.items():
         monkeypatch.setenv(key, value)
     # Would be a real local accounting side effect. Never consume it when
     # global resource authority is unverified.
