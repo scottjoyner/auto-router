@@ -54,7 +54,7 @@ async def test_dispatcher_marks_success_delivered(monkeypatch, tmp_path) -> None
     )
 
     async def fake_post(self, url, json, **kwargs):
-        return httpx.Response(202, json={"ok": True})
+        return httpx.Response(202, json={"accepted": True, "event_id": json["event_id"]})
 
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     dispatcher = AssistXEventDispatcher(outbox, sink_url="http://assistx.test/events")
@@ -140,7 +140,7 @@ async def test_dispatcher_canonical_envelope_uses_string_node_id_fallback(monkey
 
     async def fake_post(self, url, json, **kwargs):
         captured["json"] = json
-        return httpx.Response(202, json={"ok": True})
+        return httpx.Response(202, json={"accepted": True, "event_id": json["event_id"]})
 
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     dispatcher = AssistXEventDispatcher(outbox, sink_url="http://assistx.test/events")
@@ -181,6 +181,7 @@ def test_canonical_envelope_preserves_valid_correlation_id() -> None:
         "event_id": "stable-event-456",
         "idempotency_key": "stable-key-456",
         "event_type": "router.synthetic",
+        "created_at": 1796414037,
         "payload": {"correlation_id": expected},
     }
     assert _build_canonical_envelope(event)["correlation_id"] == expected
