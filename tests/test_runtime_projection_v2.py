@@ -19,13 +19,14 @@ from auto_router.runtime_projection_v2 import (
     signing_message,
     validate_projection_document,
 )
+from auto_router.config import ProviderRegistry
 
 KEY_ID = "projection-key-2026"
 
 
-def provider(*, slots: int = 1) -> ProviderConfig:
+def provider(*, slots: int = 1, name: str = "assistx-xwing") -> ProviderConfig:
     return ProviderConfig(
-        name="assistx-xwing",
+        name=name,
         type="lmstudio",
         node_id="xwing",
         runtime_instance_id="lmstudio-xwing-1234",
@@ -63,6 +64,7 @@ def sign_document(
     item: ProviderConfig | None = None,
     generated_at_ms: int = 1_000_000,
     expires_at_ms: int = 1_060_000,
+    managed_provider_names: list[str] | None = None,
 ) -> dict:
     payload = {
         "schema_version": "2",
@@ -75,6 +77,8 @@ def sign_document(
         "signature_algorithm": "Ed25519",
         "signature_key_id": KEY_ID,
     }
+    if managed_provider_names is not None:
+        payload["managed_provider_names"] = managed_provider_names
     payload["checksum"] = legacy.projection_checksum(payload)
     payload["signature"] = base64.urlsafe_b64encode(
         private_key.sign(signing_message(payload))
@@ -408,3 +412,160 @@ async def test_routing_metadata_change_requires_new_generation(monkeypatch):
     assert manager.current.generation == 2
     assert state.providers.enabled()[0].worker_mode == "observer_only"
     assert state.providers.enabled()[0].models[0].worker_mode == "observer_only"
+
+
+@pytest.mark.asyncio
+async def test_scoped_projection_preserves_unmanaged_and_replaces_managed_providers(monkeypatch):
+    private_key = Ed25519PrivateKey.generate()
+    configure_key(monkeypatch, private_key)
+    install_manager_fixtures(monkeypatch)
+    monkeypatch.setattr(legacy.time, "time", lambda: 1010.0)
+
+    keep_static = provider(name="keep-static-lenovo")
+    keep_static.models[0].model_instance_id = "model-keep-static-lenovo"
+    keep_static.runtime_instance_id = "lenovo-static-1234"
+    keep_static.node_id = "lenovo"
+    retire_old = provider(name="retire-old-strata")
+    retire_old.models[0].model_instance_id = "model-retire-old-strata"
+    retire_old.runtime_instance_id = "retired-strata-1234"
+    retire_old.node_id = "retired-strata"
+    state = SimpleNamespace(
+        agents=SimpleNamespace(),
+        policies=SimpleNamespace(),
+        providers=ProviderRegistry(providers=[keep_static, retire_old]),
+    )
+    manager = RuntimeProjectionManager(state)
+    first = sign_document(
+        private_key,
+        generation=1,
+        managed_provider_names=["assistx-xwing", "retire-old-strata"],
+    )
+    await manager.apply(first)
+    assert {item.name for item in state.providers.providers} == {
+        "keep-static-lenovo",
+        "assistx-xwing",
+    }
+    assert next(
+        item for item in state.providers.providers if item.name == "keep-static-lenovo"
+    ).enabled is False
+    assert manager.current_managed_provider_names == {
+        "assistx-xwing",
+        "retire-old-strata",
+    }
+
+    second = sign_document(
+        private_key,
+        generation=2,
+        item=provider(name="assistx-xwing", slots=2),
+        managed_provider_names=["assistx-xwing"],
+        generated_at_ms=1_020_000,
+        expires_at_ms=1_080_000,
+    )
+    await manager.apply(second)
+    assert {item.name for item in state.providers.providers} == {
+        "keep-static-lenovo",
+        "assistx-xwing",
+    }
+    assert next(
+        item for item in state.providers.providers if item.name == "assistx-xwing"
+    ).parallel_slots == 2
+    assert manager.current_managed_provider_names == {"assistx-xwing"}
+
+def test_scoped_projection_requires_every_incoming_provider_in_signed_scope(monkeypatch):
+    private_key = Ed25519PrivateKey.generate()
+    configure_key(monkeypatch, private_key)
+    payload = sign_document(
+        private_key,
+        managed_provider_names=["some-other-provider"],
+    )
+    with pytest.raises(ValueError, match="inside managed_provider_names"):
+        validate_projection_document(payload, now_ms=1_010_000)
+
+def test_scoped_projection_rejects_duplicate_managed_names(monkeypatch):
+    private_key = Ed25519PrivateKey.generate()
+    configure_key(monkeypatch, private_key)
+    payload = sign_document(
+        private_key,
+        managed_provider_names=["assistx-xwing", "assistx-xwing"],
+    )
+    with pytest.raises(ValueError, match="unique"):
+        validate_projection_document(payload, now_ms=1_010_000)
+
+@pytest.mark.asyncio
+async def test_legacy_projection_without_scope_keeps_full_replacement_semantics(monkeypatch):
+    private_key = Ed25519PrivateKey.generate()
+    configure_key(monkeypatch, private_key)
+    install_manager_fixtures(monkeypatch)
+    monkeypatch.setattr(legacy.time, "time", lambda: 1010.0)
+    state = SimpleNamespace(
+        agents=SimpleNamespace(),
+        policies=SimpleNamespace(),
+        providers=ProviderRegistry(providers=[provider(name="keep-static-lenovo")]),
+    )
+    manager = RuntimeProjectionManager(state)
+    await manager.apply(sign_document(private_key))
+    assert {item.name for item in state.providers.providers} == {"assistx-xwing"}
+
+@pytest.mark.asyncio
+async def test_concurrent_scoped_generations_do_not_resurrect_retired_providers(monkeypatch):
+    private_key = Ed25519PrivateKey.generate()
+    configure_key(monkeypatch, private_key)
+    install_manager_fixtures(monkeypatch)
+    monkeypatch.setattr(legacy.time, "time", lambda: 1010.0)
+
+    keep_static = provider(name="keep-static-lenovo")
+    keep_static.models[0].model_instance_id = "model-keep-static-lenovo"
+    keep_static.runtime_instance_id = "lenovo-static-1234"
+    keep_static.node_id = "lenovo"
+    retire_old = provider(name="retire-old-strata")
+    retire_old.models[0].model_instance_id = "model-retire-old-strata"
+    retire_old.runtime_instance_id = "retired-strata-1234"
+    retire_old.node_id = "retired-strata"
+    state = SimpleNamespace(
+        agents=SimpleNamespace(),
+        policies=SimpleNamespace(),
+        providers=ProviderRegistry(providers=[keep_static, retire_old]),
+    )
+    manager = RuntimeProjectionManager(state)
+    await manager.apply(
+        sign_document(
+            private_key,
+            generation=1,
+            managed_provider_names=["assistx-xwing", "retire-old-strata"],
+        )
+    )
+
+    generation_two = sign_document(
+        private_key,
+        generation=2,
+        item=provider(name="assistx-xwing", slots=2),
+        managed_provider_names=["assistx-xwing", "retire-old-strata", "new-managed"],
+        generated_at_ms=1_020_000,
+        expires_at_ms=1_080_000,
+    )
+    generation_three = sign_document(
+        private_key,
+        generation=3,
+        item=provider(name="assistx-xwing", slots=3),
+        managed_provider_names=["assistx-xwing", "new-managed"],
+        generated_at_ms=1_030_000,
+        expires_at_ms=1_090_000,
+    )
+
+    task_two = asyncio.create_task(manager.apply(generation_two))
+    await asyncio.sleep(0)
+    task_three = asyncio.create_task(manager.apply(generation_three))
+    await asyncio.gather(task_two, task_three)
+
+    assert manager.current is not None and manager.current.generation == 3
+    assert {item.name for item in state.providers.providers} == {
+        "keep-static-lenovo",
+        "assistx-xwing",
+    }
+    assert next(
+        item for item in state.providers.providers if item.name == "keep-static-lenovo"
+    ).enabled is False
+    assert manager.current_managed_provider_names == {
+        "assistx-xwing",
+        "new-managed",
+    }
