@@ -119,7 +119,7 @@ class EventOutbox:
                 """
                 UPDATE event_outbox
                 SET status = ?, attempts = attempts + 1, updated_at = ?, last_error = ?
-                WHERE event_id = ?
+                WHERE event_id = ? AND status IN ('pending', 'retry')
                 """,
                 (status, now, error[:1000], event_id),
             )
