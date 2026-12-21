@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from auto_router.event_outbox import EventOutbox
+from auto_router.assistx_service_transport import EVENT_PATH, scoped_headers
 from auto_router.contracts_shim import SCHEMA_VERSION
 
 
@@ -58,11 +59,13 @@ def _build_canonical_envelope(event: dict[str, Any]) -> dict[str, Any]:
 
     subject: dict[str, str] = {"kind": "task", "id": task_id} if task_id else {"kind": "event", "id": event["event_id"]}
 
-    links: dict[str, str | None] = {}
+    # AssistX's canonical EventLink contract is a typed list, not a map.
+    # Keep relationship names and target labels aligned with swarm_core.py.
+    links: list[dict[str, str]] = []
     if task_id:
-        links["task_id"] = task_id
+        links.append({"rel": "FOR_TASK", "target_type": "Task", "target_id": str(task_id)})
     if route_id:
-        links["route_id"] = route_id
+        links.append({"rel": "FOR_ROUTE", "target_type": "RouteDecision", "target_id": str(route_id)})
 
     node_id = payload.get("node_id") or payload.get("provider_id") or payload.get("provider") or "unknown"
 
@@ -81,7 +84,7 @@ def _build_canonical_envelope(event: dict[str, Any]) -> dict[str, Any]:
         "metadata": {},
         "privacy": {"pii": False, "privacy_class": "internal", "retention_class": "keep"},
         "correlation_id": correlation_id,
-        "links": links if links else None,
+        "links": links,
     }
 
 
@@ -100,12 +103,18 @@ class AssistXEventDispatcher:
         max_attempts: int = 5,
         basic_auth_user: str = "",
         basic_auth_pass: str = "",
+        service_token: str = "",
     ):
         self.outbox = outbox
         self.sink_url = sink_url
         self.timeout_seconds = timeout_seconds
         self.max_attempts = max_attempts
-        self.basic_auth = (basic_auth_user, basic_auth_pass) if basic_auth_user and basic_auth_pass else None
+        self.service_token = service_token.strip()
+        self.basic_auth = (
+            (basic_auth_user, basic_auth_pass)
+            if not self.service_token and basic_auth_user and basic_auth_pass
+            else None
+        )
 
     @property
     def configured(self) -> bool:
@@ -137,7 +146,31 @@ class AssistXEventDispatcher:
             ]
 
         results: list[DispatchResult] = []
-        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+        # Validate the destination before taking any effect on the outbox.
+        # A misconfigured scoped destination must not consume retry attempts.
+        try:
+            headers = (
+                scoped_headers(str(self.sink_url), EVENT_PATH, self.service_token)
+                if self.service_token
+                else {}
+            )
+        except ValueError:
+            return [
+                DispatchResult(
+                    event_id=event["event_id"],
+                    status="configuration_hold",
+                    delivered=False,
+                    retry=True,
+                    error="AssistX scoped transport configuration rejected",
+                )
+                for event in events
+            ]
+        async with httpx.AsyncClient(
+            timeout=self.timeout_seconds,
+            headers=headers,
+            trust_env=False,
+            follow_redirects=False,
+        ) as client:
             for event in events:
                 results.append(await self._dispatch_one(client, event))
         return results

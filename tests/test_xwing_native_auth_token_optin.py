@@ -88,8 +88,10 @@ def _xwing(monkeypatch, token_file: Path | None):
 
 
 def test_default_remains_unchanged_until_auth_migration(monkeypatch):
+    # xwing :1234 now serves Strata Qwen4, so the LM Studio lane is disabled;
+    # this test still pins the anonymous-auth default of the provider entry.
     cfg = _xwing(monkeypatch, None)
-    assert cfg.enabled is True
+    assert cfg.enabled is False
     assert cfg.node_id == "xwing"
     assert cfg.api_key_file == ""
     assert cfg.api_key_env is None

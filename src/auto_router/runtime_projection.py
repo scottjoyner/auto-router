@@ -14,6 +14,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from auto_router.access_paths import RuntimeAccessPathSelector
+from auto_router.assistx_service_transport import PROJECTION_PATH, scoped_headers
 from auto_router.admission import RuntimeAdmissionController
 from auto_router.config import (
     ProviderRegistry,
@@ -255,6 +256,21 @@ def validate_projection_document(
                     str(url),
                 )
             )
+        if provider.access_path_transports:
+            approved_urls = {
+                str(url).strip().rstrip("/")
+                for url in [*access_urls, provider.base_url]
+                if str(url).strip()
+            }
+            declared_urls = {
+                str(url).strip().rstrip("/")
+                for url in provider.access_path_transports
+            }
+            if declared_urls != approved_urls:
+                errors.append(
+                    f"{provider.name}: access_path_transports must exactly cover "
+                    "the approved access URLs"
+                )
         runtime_id = str(provider.runtime_instance_id or "")
         capacity = (
             int(provider.parallel_slots),
@@ -491,10 +507,13 @@ async def projection_poll_task(
     )
     username = os.getenv("AUTO_ROUTER_ASSISTX_BASIC_AUTH_USER", "").strip()
     password = os.getenv("AUTO_ROUTER_ASSISTX_BASIC_AUTH_PASS", "").strip()
-    auth = httpx.BasicAuth(username, password) if username or password else None
+    token = os.getenv("AUTO_ROUTER_INTERNAL_SERVICE_TOKEN", "").strip()
+    auth = httpx.BasicAuth(username, password) if not token and (username or password) else None
     while True:
         try:
-            async with httpx.AsyncClient(timeout=timeout, auth=auth) as client:
+            headers = scoped_headers(url, PROJECTION_PATH, token) if token else {}
+            async with httpx.AsyncClient(timeout=timeout, auth=auth, headers=headers,
+                                         trust_env=False, follow_redirects=False) as client:
                 response = await client.get(url)
                 response.raise_for_status()
                 payload = response.json()
@@ -502,6 +521,9 @@ async def projection_poll_task(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            manager.last_error = f"{type(exc).__name__}: {exc}"[:1000]
+            if isinstance(exc, httpx.HTTPStatusError):
+                manager.last_error = f"AssistX projection HTTP {exc.response.status_code}"
+            else:
+                manager.last_error = f"AssistX projection poll failed: {type(exc).__name__}"
             manager.last_attempt_at_ms = int(time.time() * 1000)
         await asyncio.sleep(interval)

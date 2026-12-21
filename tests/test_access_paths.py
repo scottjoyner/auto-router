@@ -124,3 +124,149 @@ def test_transport_classification_distinguishes_lan_and_tailnet() -> None:
     assert classify_access_transport("http://192.168.1.44:1234/v1") == "lan"
     assert classify_access_transport("http://100.90.80.70:1234/v1") == "tailscale"
     assert classify_access_transport("http://xwing.example.ts.net:1234/v1") == "tailscale"
+
+
+
+@pytest.mark.asyncio
+async def test_explicit_transport_metadata_survives_host_gateway_proxy_urls() -> None:
+    lan = "http://host.docker.internal:19190/v1"
+    tailscale = "http://host.docker.internal:19187/v1"
+    model = ModelConfig(alias="strata/qwen4", provider_model="strata/qwen4")
+    provider = ProviderConfig(
+        name="strata-xwing-proxy",
+        type="openai_compatible",
+        node_id="xwing",
+        runtime_instance_id="xwing-strata-qwen4",
+        base_url=lan,
+        access_urls=[lan, tailscale],
+        access_path_transports={lan: "lan", tailscale: "tailscale"},
+        parallel_slots=4,
+        queue_limit=4,
+        models=[model],
+    )
+    candidate = ProviderCandidate(provider=provider, model=model)
+    selector = RuntimeAccessPathSelector([provider], probe=lambda _url: _true())
+
+    choice = await selector.select(candidate)
+
+    assert choice.base_url == lan
+    assert choice.transport == "lan"
+
+
+@pytest.mark.asyncio
+async def test_explicit_transport_metadata_tracks_tailscale_fallback() -> None:
+    lan = "http://host.docker.internal:19190/v1"
+    tailscale = "http://host.docker.internal:19187/v1"
+    model = ModelConfig(alias="strata/qwen4", provider_model="strata/qwen4")
+    provider = ProviderConfig(
+        name="strata-xwing-proxy",
+        type="openai_compatible",
+        node_id="xwing",
+        runtime_instance_id="xwing-strata-qwen4",
+        base_url=lan,
+        access_urls=[lan, tailscale],
+        access_path_transports={lan: "lan", tailscale: "tailscale"},
+        parallel_slots=4,
+        queue_limit=4,
+        models=[model],
+    )
+    candidate = ProviderCandidate(provider=provider, model=model)
+
+    async def probe(url: str) -> bool:
+        return url == tailscale
+
+    selector = RuntimeAccessPathSelector([provider], probe=probe)
+    choice = await selector.select(candidate)
+
+    assert choice.base_url == tailscale
+    assert choice.transport == "tailscale"
+
+
+async def _true() -> bool:
+    return True
+
+
+@pytest.mark.asyncio
+async def test_probe_passes_provider_headers_and_rejects_forbidden_primary_path(
+    monkeypatch,
+) -> None:
+    lan = "http://host.docker.internal:19185/v1"
+    tailscale = "http://host.docker.internal:19187/v1"
+    model = ModelConfig(alias="strata/qwen4", provider_model="strata/qwen4")
+    provider = ProviderConfig(
+        name="strata-r9700",
+        type="openai_compatible",
+        node_id="x1-370",
+        runtime_instance_id="x1-strata-compact",
+        base_url=lan,
+        access_urls=[lan, tailscale],
+        access_path_transports={lan: "lan", tailscale: "tailscale"},
+        headers={"Host": "127.0.0.1"},
+        parallel_slots=4,
+        queue_limit=4,
+        models=[model],
+    )
+    candidate = ProviderCandidate(provider=provider, model=model)
+    observed: list[tuple[str, dict[str, str] | None]] = []
+
+    class Response:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+
+    class FakeClient:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def get(self, url: str, *, headers=None):
+            observed.append((url, headers))
+            return Response(403 if url.startswith(lan) else 200)
+
+    monkeypatch.setattr("auto_router.access_paths.httpx.AsyncClient", FakeClient)
+    selector = RuntimeAccessPathSelector([provider])
+
+    choice = await selector.select(candidate)
+
+    assert choice.base_url == tailscale
+    assert choice.transport == "tailscale"
+    assert observed == [
+        (f"{lan}/models", {"Host": "127.0.0.1"}),
+        (f"{tailscale}/models", {"Host": "127.0.0.1"}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_forbidden_all_approved_paths_fail_closed(monkeypatch) -> None:
+    candidate = _candidate()
+
+    class Response:
+        status_code = 403
+
+    class FakeClient:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def get(self, _url: str, *, headers=None):
+            return Response()
+
+    monkeypatch.setattr("auto_router.access_paths.httpx.AsyncClient", FakeClient)
+    selector = RuntimeAccessPathSelector([candidate.provider])
+
+    with pytest.raises(ProviderError, match="no approved access path"):
+        await selector.select(candidate)
+
+    assert all(
+        value == 1
+        for value in selector.snapshot()[0]["probe_failures"].values()
+    )

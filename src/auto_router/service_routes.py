@@ -24,6 +24,7 @@ async def dispatch_outbox_batch(state: Any, limit: int = 25, dry_run: bool = Fal
         max_attempts=settings.assistx_event_dispatch_max_attempts,
         basic_auth_user=settings.assistx_basic_auth_user,
         basic_auth_pass=settings.assistx_basic_auth_pass,
+        service_token=settings.internal_service_token,
     )
     lock = getattr(state, "outbox_dispatch_lock", None)
     if lock is not None:

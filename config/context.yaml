@@ -106,13 +106,13 @@ nodes:
         detail: Fresh Beelink LM Studio endpoint for worker dispatch
         priority: 43
   - node_id: scotts-macbook-air
-    display_name: MacBook Air (unqualified)
+    display_name: MacBook Air (multimodal)
     lane: local
     local: true
     can_use_free_api: false
-    running: false
-    capabilities: [fast_draft, low_latency, quick_iteration]
-    detail: 8GB M2; LM Studio LFM3 Omni endpoint has not passed a real completion check; excluded from routing
+    running: true
+    capabilities: [fast_draft, low_latency, quick_iteration, vision]
+    detail: 8GB M2; LM Studio LFM3 Omni 2B Q8_0, 4 slots, 4096 loaded context; text+image completion verified 2026-12-21 (audio transport unsupported)
     services:
       - service_id: provider.lmstudio-scotts-macbook-air.api
         name: MacBook Air LM Studio
@@ -121,9 +121,9 @@ nodes:
         service_type: openai_compatible_api
         node_id: scotts-macbook-air
         provider: lmstudio-scotts-macbook-air
-        status: offline
-        tags: [lmstudio, local_llm, openai_compatible, unqualified]
-        detail: No successful inference completion verified; do not route
+        status: online
+        tags: [lmstudio, local_llm, openai_compatible, multimodal, vision]
+        detail: Text and image input verified; LM Studio rejects input_audio on /v1/chat/completions
         priority: 90
   - node_id: deathstar
     display_name: GPU Specialist (Deathstar)
@@ -132,7 +132,7 @@ nodes:
     can_use_free_api: false
     running: true
     capabilities: [gpu_accelerated, fast_inference, low_latency]
-    detail: RX 480 8GB; supervised LFM3 Omni 2B Q8 on Vulkan0, 8K context, one slot
+    detail: RX 480 8GB; supervised LFM3 Omni 2B BF16 on Vulkan0, 128K context, one slot
     services:
       - service_id: deathstar.lmstudio
         name: Legacy Deathstar LM Studio
@@ -145,14 +145,14 @@ nodes:
         detail: Legacy :1234 endpoint is unreachable and is not admitted for inference
         priority: 90
       - service_id: deathstar.lfm3.omni.q8
-        name: Deathstar LFM3 Omni 2B Q8
+        name: Deathstar LFM3 Omni 2B BF16
         url: http://100.78.106.121:1236/v1
         health_url: http://100.78.106.121:1236/v1/models
         service_type: openai_compatible_api
         node_id: deathstar
         status: online
-        tags: [local_llm, llama_cpp, openai_compatible, lfm3, low_latency, hermes_worker]
-        detail: Supervised RX480 Vulkan0 runtime; Q8 weights; 8192 context; parallel 1
+        tags: [local_llm, llama_cpp, openai_compatible, lfm3, low_latency, multimodal]
+        detail: Supervised RX480 Vulkan0 runtime; BF16 weights; 128000 context; parallel 1
         priority: 10
       - service_id: deathstar.neo4j.browser
         name: Deathstar Neo4j Browser
@@ -271,19 +271,19 @@ providers:
     can_use_free_api: false
     free_api_credits: null
     blocked: false
-    capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification]
-    detail: Supervised RX480 LFM3 Omni 2B Q8; 8K context; one in-flight request; tool effects remain separately authorized
+    capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification, compression, large_context]
+    detail: Supervised RX480 LFM3 Omni 2B BF16; 128K context; one in-flight request; tool effects remain separately authorized
     services:
       - service_id: provider.llama-cpp-deathstar-omni-q8.api
-        name: Deathstar LFM3 Omni 2B Q8 API
+        name: Deathstar LFM3 Omni 2B BF16 API
         url: http://100.78.106.121:1236/v1
         health_url: http://100.78.106.121:1236/v1/models
         service_type: openai_compatible_api
         node_id: deathstar
         provider: llama-cpp-deathstar-omni-q8
         status: online
-        tags: [llama_cpp, local_llm, lfm3, low_latency, hermes_worker]
-        detail: Provider URL for the supervised Deathstar RX480 Q8 runtime
+        tags: [llama_cpp, local_llm, lfm3, low_latency, multimodal]
+        detail: Provider URL for the supervised Deathstar RX480 BF16 runtime
         priority: 10
   - provider: lmstudio-beelink-ryzen-7-mini-pc
     node_id: beelink-ryzen-7-mini-pc

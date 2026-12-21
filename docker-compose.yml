@@ -80,6 +80,7 @@ services:
       - ${ORNITH_X1_370_CREDENTIAL_DIR:-/home/scott/.config/assistx/router-secrets}:/run/provider-secrets:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "x1-370.tailcb8954.ts.net:host-gateway"
     depends_on:
       redis:
         condition: service_healthy

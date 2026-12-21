@@ -28,30 +28,37 @@ providers:
     assert "chat" in registry.providers[0].models[0].capabilities
 
 
-def test_macbook_air_provider_stays_disabled_until_live_completion_proof() -> None:
+def test_macbook_air_provider_enabled_after_live_vision_completion() -> None:
     config_path = Path(__file__).resolve().parents[1] / "config" / "providers.yaml"
 
     registry = load_provider_registry(config_path)
     provider = next(provider for provider in registry.providers if provider.name == "lmstudio-scotts-macbook-air")
 
     assert provider.node_id == "scotts-macbook-air"
-    assert provider.base_url.endswith("scotts-macbook-air.tailcb8954.ts.net:1234/v1")
-    assert provider.enabled is False
-    assert provider.parallel_slots == 0
-    assert provider.models == []
+    assert provider.base_url.endswith(":1234/v1")
+    assert provider.enabled is True
+    assert provider.parallel_slots == 1
+    model = provider.models[0]
+    assert model.alias == "local/macbook-air-lfm3-omni-2b"
+    assert model.provider_model == "lfm3-omni-2b"
+    assert "vision" in model.capabilities
+    # LM Studio currently rejects input_audio content parts on
+    # /v1/chat/completions, so the router must not advertise audio.
+    assert "audio" not in model.capabilities
+    assert model.context_window == 4096
 
 
-def test_deathstar_lfm3_omni_q8_is_a_bounded_llama_cpp_provider() -> None:
+def test_deathstar_lfm3_omni_bf16_is_a_bounded_llama_cpp_provider() -> None:
     from auto_router.providers import OpenAICompatibleProvider, build_provider
 
     config_path = Path(__file__).resolve().parents[1] / "config" / "providers.yaml"
     registry = load_provider_registry(config_path)
     provider = next(p for p in registry.providers if p.name == "llama-cpp-deathstar-omni-q8")
-    model = next(m for m in provider.models if m.alias == "local/deathstar-lfm3-omni-2b-q8")
+    model = next(m for m in provider.models if m.alias == "local/deathstar-lfm3-omni-2b-bf16")
 
     assert provider.type == "llama_cpp"
     assert provider.node_id == "deathstar"
-    assert provider.runtime_instance_id == "deathstar-rx480-lfm3-omni-2b-q8-1236"
+    assert provider.runtime_instance_id == "deathstar-rx480-lfm3-omni-2b-bf16-128k-20261221"
     assert provider.runtime_kind == "llama.cpp"
     assert provider.runtime_version == "0.7.0-dev (build 0, commit unknown)"
     assert provider.headless is True
@@ -62,18 +69,18 @@ def test_deathstar_lfm3_omni_q8_is_a_bounded_llama_cpp_provider() -> None:
     assert provider.queue_timeout_seconds == 0
     assert provider.allow_agent_runtime is False
     assert provider.allow_code_execution is False
-    assert model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
-    assert model.model_instance_id == "deathstar-rx480-lfm3-omni-2b-q8-20261205"
-    assert model.artifact_fingerprint == "sha256:59118f661eaacb93d204723d76355b53347f0940b508c11412f6290fd49158d4"
-    assert model.quantization == "Q8_0"
-    assert model.context_window == 8192
+    assert model.provider_model == "deathstar-lfm3-omni-2b-bf16-rx480"
+    assert model.model_instance_id == "deathstar-rx480-lfm3-omni-2b-bf16-20261221"
+    assert model.artifact_fingerprint == "sha256:58a6d91f532e4685336ec90699d425f89f61bffa1b0bc685bf7ae9e09f72efff"
+    assert model.quantization == "BF16"
+    assert model.context_window == 128000
     assert {"chat", "low_latency", "local_only", "classification"}.issubset(model.capabilities)
     assert "tool_use" not in model.capabilities
     assert "hermes_worker" not in model.capabilities
     assert isinstance(build_provider(provider), OpenAICompatibleProvider)
 
 
-def test_deathstar_context_selects_q8_and_blocks_legacy_lmstudio() -> None:
+def test_deathstar_context_selects_bf16_and_blocks_legacy_lmstudio() -> None:
     import yaml
 
     context_path = Path(__file__).resolve().parents[1] / "config" / "context.yaml"
@@ -82,13 +89,13 @@ def test_deathstar_context_selects_q8_and_blocks_legacy_lmstudio() -> None:
     q8_service = next(s for s in node["services"] if s["service_id"] == "deathstar.lfm3.omni.q8")
     assert q8_service["url"] == "http://100.78.106.121:1236/v1"
     assert q8_service["status"] == "online"
-    assert "8192 context" in q8_service["detail"]
+    assert "128000 context" in q8_service["detail"]
     providers = {p["provider"]: p for p in context["providers"]}
     assert providers["lmstudio-deathstar"]["blocked"] is True
     assert providers["llama-cpp-deathstar-omni-q8"]["blocked"] is False
 
 
-def test_deathstar_q8_explicit_alias_routes_directly_to_the_verified_baseline() -> None:
+def test_deathstar_bf16_explicit_alias_routes_directly_to_the_verified_baseline() -> None:
     from auto_router.config import load_agent_worker_registry, load_context_snapshot
     from auto_router.models import RouterRequest
     from auto_router.policy import PolicyEngine
@@ -100,9 +107,9 @@ def test_deathstar_q8_explicit_alias_routes_directly_to_the_verified_baseline() 
     context = load_context_snapshot(root / "config" / "context.yaml", providers, agents)
     engine = PolicyEngine(providers, policies, "interactive_balanced", context)
     request = RouterRequest(
-        request_id="deathstar-q8-explicit-baseline-route",
+        request_id="deathstar-bf16-explicit-baseline-route",
         route="chat_completions",
-        model="local/deathstar-lfm3-omni-2b-q8",
+        model="local/deathstar-lfm3-omni-2b-bf16",
         local_only=True,
         required_capabilities={"chat"},
     )
@@ -110,10 +117,10 @@ def test_deathstar_q8_explicit_alias_routes_directly_to_the_verified_baseline() 
     plan = engine.plan(request)
     assert plan.profile_name == "exact_model"
     assert plan.stages[0].candidates[0].provider.name == "llama-cpp-deathstar-omni-q8"
-    assert plan.stages[0].candidates[0].model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
+    assert plan.stages[0].candidates[0].model.provider_model == "deathstar-lfm3-omni-2b-bf16-rx480"
 
 
-def test_deathstar_q8_has_best_policy_score_for_local_low_latency_requests() -> None:
+def test_deathstar_bf16_has_best_policy_score_for_local_low_latency_requests() -> None:
     from auto_router.config import load_agent_worker_registry, load_context_snapshot
     from auto_router.models import RouterRequest
     from auto_router.policy import PolicyEngine
@@ -125,21 +132,25 @@ def test_deathstar_q8_has_best_policy_score_for_local_low_latency_requests() -> 
     context = load_context_snapshot(root / "config" / "context.yaml", providers, agents)
     engine = PolicyEngine(providers, policies, "interactive_balanced", context)
     request = RouterRequest(
-        request_id="deathstar-q8-low-latency-policy-score",
+        request_id="deathstar-bf16-low-latency-policy-score",
         route="chat_completions",
         local_only=True,
         required_capabilities={"chat", "low_latency"},
     )
 
     plan = engine.plan(request)
-    q8 = next(c for c in plan.stages[0].candidates if c.provider.name == "llama-cpp-deathstar-omni-q8")
-    assert q8.model.provider_model == "deathstar-lfm3-omni-2b-q8-rx480"
-    assert q8.score == min(c.score for c in plan.stages[0].candidates)
-    assert "tool_use" not in q8.model.capabilities
-    assert "hermes_worker" not in q8.model.capabilities
+    ordered = sorted(plan.stages[0].candidates, key=lambda c: c.score)
+    bf16 = next(c for c in ordered if c.provider.name == "llama-cpp-deathstar-omni-q8")
+    assert bf16.model.provider_model == "deathstar-lfm3-omni-2b-bf16-rx480"
+    # The R9700 primary lane outranks the 2B RX480 lane for interactive
+    # requests; the RX480 lane still outranks the MacBook Air and Optiplex.
+    assert ordered[0].provider.name == "strata-r9700"
+    assert ordered[1] is bf16
+    assert "tool_use" not in bf16.model.capabilities
+    assert "hermes_worker" not in bf16.model.capabilities
 
 
-def test_deathstar_q8_projection_is_fully_identified_and_private(monkeypatch) -> None:
+def test_deathstar_bf16_projection_is_fully_identified_and_private(monkeypatch) -> None:
     import time
     from auto_router.runtime_projection import (
         projection_checksum,
@@ -173,7 +184,7 @@ def test_deathstar_q8_projection_is_fully_identified_and_private(monkeypatch) ->
     )
     document = validate_projection_document(payload, secret=secret, now_ms=now + 1)
     assert document.providers[0].models[0].artifact_fingerprint.startswith("sha256:")
-    assert document.providers[0].models[0].quantization == "Q8_0"
+    assert document.providers[0].models[0].quantization == "BF16"
     assert document.providers[0].allow_code_execution is False
     assert document.providers[0].allow_agent_runtime is False
 

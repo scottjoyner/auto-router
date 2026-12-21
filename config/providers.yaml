@@ -7,26 +7,22 @@ providers:
   - name: lmstudio-xwing
     type: lmstudio
     node_id: xwing
-    enabled: true
-    base_url: ${LMSTUDIO_XWING_BASE_URL:-http://xwing.tailcb8954.ts.net:1234/v1}
-    # Optional owner-only credential path for a future coordinated native-auth cutover.
-    # Blank by default: preserves current behavior until operator provisions a token.
-    # When set, missing/unsafe file fails closed (no anonymous fallback).
+    enabled: false
+    base_url: ${LMSTUDIO_XWING_BASE_URL:-http://100.108.99.47:1234/v1}
     api_key_file: ${LMSTUDIO_XWING_API_KEY_FILE:-}
     priority: 90
     quota_class: local
+    runtime_instance_id: xwing-lmstudio-inkling-20261205
+    parallel_slots: 1
+    queue_limit: 0
+    queue_timeout_seconds: 0
+    allow_agent_runtime: false
+    allow_code_execution: false
     models:
-      - alias: local/ornith-1.5-35b
-        provider_model: destroyer-ornith-apex-mtp
-        capabilities: [chat, streaming, code, json, local_only, hermes_worker]
+      - alias: local/xwing-inkling-2-mini
+        provider_model: thinkingmachines/inkling-2-mini
+        capabilities: [chat, local_only, reasoning]
         context_window: 32768
-      - alias: local/nomic-embed-text-v1.5
-        provider_model: text-embedding-nomic-embed-text-v1.5
-        # "embeddings" satisfies the /v1/embeddings required_capabilities filter
-        # added by the /v1/embeddings route; "embed"/"embedding" are what
-        # policy._capability_tier buckets on for modality.
-        capabilities: [embeddings, embed, embedding, local_only]
-        context_window: 8192
 
 
   # Ternary Bonsai 2 27B (PTQ1_0) on xwing, served by the PrismML llama.cpp fork.
@@ -35,7 +31,7 @@ providers:
   - name: lmstudio-xwing-bonsai2
     type: lmstudio
     node_id: xwing
-    enabled: true
+    enabled: false
     base_url: ${LMSTUDIO_XWING_BONSAI2_BASE_URL:-http://xwing.tailcb8954.ts.net:18270/v1}
     api_key_env: TERNARY_BONSAI2_API_KEY
     priority: 200
@@ -59,23 +55,32 @@ providers:
     quota_class: local
     models: []
 
-  # Legacy LM Studio :1234 catalog is unreachable and must not receive inference.
+  # Legacy LM Studio :1234 entry. The old Qwen 0.8B catalog is no longer
+  # reachable from the router; keep its identity for audit, but do not route to it.
   - name: lmstudio-deathstar
     type: lmstudio
-    node_id: deathstar
+    node_id: deathstar-XPS-8920
     enabled: false
     base_url: ${LMSTUDIO_DEATHSTAR_BASE_URL:-http://100.78.106.121:1234/v1}
     priority: 220
     quota_class: local
-    models: []
+    models:
+      - alias: local/deathstar-0.8b
+        provider_model: qwen3.5-0.8b-claude-4.6-opus-reasoning-distilled
+        capabilities: [chat, streaming, json, low_latency, local_only, quick_iteration, reasoning, hermes_worker]
+        context_window: 262144
 
-  # Supervised Deathstar RX480 LFM3 Omni 2B Q8 runtime. The native model
-  # catalog and real chat completion were verified on :1236. One 8K slot;
-  # no queue. Tool-call generation does not authorize tool execution.
+  # Active Deathstar RX 480 LFM3 Omni BF16 (FP16) runtime. It is a dedicated
+  # bare llama.cpp Vulkan server, not LM Studio: /v1/models lists only the
+  # resident model. One slot, no queue, max trained 128K context (model config
+  # and GGUF metadata; model card lists 32K). The provider name and server
+  # legacy alias are retained for compatibility; the MacBook Air Q8_0 Omni
+  # lane is for image work (its LM Studio API rejects audio input).
+  # Agent/tool execution stays separately gated.
   - name: llama-cpp-deathstar-omni-q8
     type: llama_cpp
     node_id: deathstar
-    runtime_instance_id: deathstar-rx480-lfm3-omni-2b-q8-1236
+    runtime_instance_id: deathstar-rx480-lfm3-omni-2b-bf16-128k-20261221
     runtime_kind: llama.cpp
     runtime_version: "0.7.0-dev (build 0, commit unknown)"
     headless: true
@@ -91,39 +96,114 @@ providers:
     allow_agent_runtime: false
     allow_code_execution: false
     models:
-      - alias: local/deathstar-lfm3-omni-2b-q8
-        provider_model: deathstar-lfm3-omni-2b-q8-rx480
-        model_instance_id: deathstar-rx480-lfm3-omni-2b-q8-20261205
-        artifact_fingerprint: sha256:59118f661eaacb93d204723d76355b53347f0940b508c11412f6290fd49158d4
-        quantization: Q8_0
-        capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification]
-        context_window: 8192
+      - alias: local/deathstar-lfm3-omni-2b-bf16
+        provider_model: deathstar-lfm3-omni-2b-bf16-rx480
+        model_instance_id: deathstar-rx480-lfm3-omni-2b-bf16-20261221
+        artifact_fingerprint: sha256:58a6d91f532e4685336ec90699d425f89f61bffa1b0bc685bf7ae9e09f72efff
+        quantization: BF16
+        capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification, compression, large_context]
+        context_window: 128000
 
+  # Qualified Strata Qwen4 endpoints. Docker reaches the host-loopback
+  # APIs through private docker0 bridge proxies; Host override satisfies
+  # Strata's DNS-rebinding guard without exposing the APIs on the LAN.
+  - name: strata-r9700
+    type: openai_compatible
+    node_id: x1-370
+    runtime_instance_id: x1-strata-compact
+    runtime_kind: strata
+    headless: true
+    enabled: true
+    base_url: ${STRATA_R9700_BASE_URL:-http://host.docker.internal:19185/v1}
+    access_urls:
+      - http://host.docker.internal:19185/v1
+      - https://x1-370.tailcb8954.ts.net:8452/v1
+    access_path_transports:
+      http://host.docker.internal:19185/v1: host_gateway
+      https://x1-370.tailcb8954.ts.net:8452/v1: tailscale
+    headers:
+      Host: "127.0.0.1"
+    priority: 55
+    quota_class: local
+    parallel_slots: 4
+    queue_limit: 4
+    queue_timeout_seconds: 60
+    allow_agent_runtime: true
+    allow_code_execution: false
+    models:
+      - alias: local/strata-qwen4-r9700
+        provider_model: qwen4-35b-a3b-compact
+        model_instance_id: x1-r9700-qwen4-35b-a3b-compact-20261207
+        quantization: Q4_Lite+PLE_Q8_0
+        capabilities: [chat, streaming, code, json, local_only, reasoning, large_context, hermes_worker]
+        context_window: 196608
+        worker_mode: primary
+        routing_roles: [full_agent, reasoning, coding, long_context]
+        allow_agent_runtime: true
+        allow_code_execution: false
+
+  - name: strata-xwing
+    type: openai_compatible
+    node_id: xwing
+    runtime_instance_id: xwing-strata-compact
+    runtime_kind: strata
+    headless: true
+    enabled: true
+    base_url: ${STRATA_XWING_BASE_URL:-http://host.docker.internal:19190/v1}
+    access_urls:
+      - http://host.docker.internal:19190/v1
+      - http://host.docker.internal:19187/v1
+    access_path_transports:
+      http://host.docker.internal:19190/v1: lan
+      http://host.docker.internal:19187/v1: tailscale
+    headers:
+      Host: "127.0.0.1"
+    priority: 75
+    quota_class: local
+    parallel_slots: 4
+    queue_limit: 4
+    queue_timeout_seconds: 60
+    allow_agent_runtime: true
+    allow_code_execution: false
+    models:
+      - alias: local/strata-qwen4-xwing
+        provider_model: strata/qwen4-35b-a3b-compact
+        model_instance_id: xwing-qwen4-35b-a3b-compact-20261207
+        quantization: Q4_Lite+PLE_Q4
+        capabilities: [chat, streaming, code, json, local_only, reasoning, large_context, hermes_worker]
+        context_window: 65536
+        worker_mode: primary
+        routing_roles: [full_agent, reasoning, coding, long_context]
+        allow_agent_runtime: true
+        allow_code_execution: false
+
+  # Shared LM Studio server: both resident models use one conservative
+  # admission slot across the physical host until swap pressure is resolved.
   - name: lmstudio-x1-370
     type: lmstudio
     node_id: x1-370
-    runtime_instance_id: x1-370-ornith-1.5-35b-a3b-apex-mtp
-    enabled: true
-    base_url: ${LMSTUDIO_X1_370_BASE_URL:-http://host.docker.internal:1235/v1}
-    api_key_env: ORNITH_X1_370_API_KEY
+    runtime_instance_id: x1-370-lmstudio-dual-20261205
+    enabled: false
+    base_url: ${LMSTUDIO_X1_BASE_URL:-http://host.docker.internal:1234/v1}
+    api_key_file: /run/provider-secrets/x1-lmstudio.token
     priority: 100
     quota_class: local
     parallel_slots: 1
     queue_limit: 0
     queue_timeout_seconds: 0
+    allow_agent_runtime: false
+    allow_code_execution: false
     models:
-      - alias: local/ornith-1.5-35b-a3b-apex-mtp
-        provider_model: ornith-1.5-35b-a3b-apex-mtp
-        capabilities: [chat, reasoning, json, local_only, large_context, hermes_worker]
-        context_window: 262144
-      - alias: local/tool-call-x1
-        provider_model: refinedtoolcallv5-3b
-        capabilities: [chat, streaming, code, json, local_only, hermes_worker, tool_use]
-        context_window: 131072
-      - alias: local/quick
-        provider_model: toolcall-v5-3b-combined-r2
-        capabilities: [chat, streaming, code, json, local_only, hermes_worker]
-        context_window: 131072
+      - alias: local/inkling-2-mini
+        provider_model: thinkingmachines/inkling-2-mini
+        quantization: Q4_K_M
+        capabilities: [chat, local_only, reasoning]
+        context_window: 32768
+      - alias: local/qwen4-35b-a3b
+        provider_model: qwen/qwen4-35b-a3b
+        quantization: Q4_K_M
+        capabilities: [chat, local_only, reasoning]
+        context_window: 32768
 
   # x1 FastFlowLM/Lemonade NPU lane. This is a separate runtime from the
   # LM Studio :1234 provider above. The API does not expose a context limit;
@@ -133,7 +213,7 @@ providers:
     type: openai_compatible
     node_id: x1-370
     runtime_instance_id: x1-370-fastflowlm-qwen3.6-moe-35b-a3b
-    enabled: true
+    enabled: false
     base_url: ${FASTFLOWLM_X1_NPU_BASE_URL:-http://100.64.43.123:52625/v1}
     priority: 115
     quota_class: local
@@ -154,11 +234,11 @@ providers:
     type: lmstudio
     node_id: beelink-ryzen-7-mini-pc
     runtime_instance_id: beelink-ryzen-7-mini-pc-lfm2.5-1.2b
-    enabled: true
+    enabled: false
     base_url: ${LMSTUDIO_BEELINK_BASE_URL:-http://100.85.72.121:1234/v1}
     priority: 240
     quota_class: local
-    parallel_slots: 4
+    parallel_slots: 0
     queue_limit: 0
     queue_timeout_seconds: 0
     models:
@@ -183,7 +263,7 @@ providers:
   - name: lmstudio-lenovo-ideapad-330s-15ikb
     type: lmstudio
     node_id: scott-lenovo-ideapad-330s-15ikb
-    enabled: true
+    enabled: false
     base_url: ${LMSTUDIO_LENOVO_BASE_URL:-http://scott-lenovo-ideapad-330s-15ikb.tailcb8954.ts.net:1234/v1}
     priority: 160
     quota_class: local
@@ -193,62 +273,65 @@ providers:
         capabilities: [chat, streaming, json, local_only, quick_iteration, reasoning, moe]
         context_window: 32768
 
-  # CONTAINMENT LIFTED 2026-10-16: precondition re-verified before enabling.
-  #   optiplex:1234 answered 200 over the tailnet; both declared models served
-  #   (qwen3.5-0.8b-claude-4.6-opus-reasoning-distilled, text-embedding-nomic-embed-text-v1.5).
-  #   Containment was imposed by 6284baf (2026-08-27) while OptiPlex was offline.
-  # NOTE: an enable was attempted 2026-10-05 and reverted 2026-10-06 with no
-  # recorded reason; this re-enable is evidence-based, not a repeat of that attempt.
-  # CONTAINED 2026-08-27: OptiPlex is offline on Tailscale and LAN; repeated
-  # routed requests are timing out. Keep the Optimax dual-server config intact,
-  # but fail closed until direct /v1/models + completion proof returns.
-  - name: lmstudio-optiplex-9030-aio
-    type: lmstudio
+  # Reconciled 2026-12-10: LM Studio :1234 has no loaded model. The actual
+  # resident OptiPlex runtime is the verified llama.cpp Vulkan endpoint on :1236.
+  # One admitted slot and no queue; the server itself exposes four idle slots.
+  - name: llama-cpp-optiplex-lfm2.5-1.2b
+    type: llama_cpp
     node_id: scott-optiplex-9030-aio
-    runtime_instance_id: scott-optiplex-9030-aio-qwen035-08b
+    runtime_instance_id: scott-optiplex-9030-aio-lfm2.5-1.2b-q5-1236
+    runtime_kind: llama.cpp
+    headless: true
     enabled: true
-    base_url: ${LMSTUDIO_OPTIPLEX_BASE_URL:-http://scott-optiplex-9030-aio.tailcb8954.ts.net:1234/v1}
+    base_url: http://100.69.158.114:1236/v1
+    access_urls:
+      - http://100.69.158.114:1236/v1
+    access_path_transports:
+      http://100.69.158.114:1236/v1: tailscale
     priority: 155
     quota_class: local
     parallel_slots: 1
     queue_limit: 0
     queue_timeout_seconds: 0
+    allow_agent_runtime: false
+    allow_code_execution: false
     models:
-      - alias: local/optiplex-fast
-        provider_model: qwen3.5-0.8b-claude-4.6-opus-reasoning-distilled
-        capabilities: [chat, streaming, json, low_latency, local_only, quick_iteration, memory_constrained, low_concurrency]
-        context_window: 32768
+      - alias: local/optiplex-lfm2.5-1.2b-q5
+        provider_model: vulkan-iGPU
+        model_instance_id: optiplex-lfm2.5-1.2b-q5-20261210
+        artifact_fingerprint: sha256:fa03f3ac4da941a53a0cd4450aacf6a80804c6a1ff885d2fdcbe9406c03215c4
+        quantization: Q5_K_M
+        capabilities: [chat, streaming, json, low_latency, local_only, quick_iteration, classification, compression]
+        context_window: 4096
         max_concurrency: 1
-        recommended_use: [compression, classification, extraction, quick_iteration]
-      - alias: local/nomic-embed-text-v1.5
-        provider_model: text-embedding-nomic-embed-text-v1.5
-        # "embeddings" satisfies the /v1/embeddings required_capabilities filter
-        # added by the /v1/embeddings route; "embed"/"embedding" are what
-        # policy._capability_tier buckets on for modality.
-        capabilities: [embeddings, embed, embedding, local_only]
-        context_window: 8192
 
-  # MacBook Air LFM3 Omni is configured but has not passed a real completion
-  # check. Keep it out of routing until the endpoint proves it can answer.
+  # Resident MacBook Air LFM3 Omni 2B Q8_0 (4-slot, 4096 loaded context,
+  # F16 mmproj): enabled for image work. LM Studio's /v1/chat/completions
+  # accepts text+image_url but currently rejects input_audio (verified), so
+  # do not advertise audio capability from the router until a working audio
+  # transport is in place.
   - name: lmstudio-scotts-macbook-air
     type: lmstudio
     node_id: scotts-macbook-air
-    runtime_instance_id: scotts-macbook-air-lfm3-omni-2b
-    enabled: false
-    base_url: ${LMSTUDIO_MACBOOK_AIR_BASE_URL:-http://scotts-macbook-air.tailcb8954.ts.net:1234/v1}
-    access_urls:
-      - http://100.85.64.117:1234/v1
-    api_key_env: LMSTUDIO_MACBOOK_AIR_API_KEY
+    runtime_instance_id: scotts-macbook-air-lfm3-omni-2b-20261205
+    enabled: true
+    base_url: ${LMSTUDIO_MACBOOK_AIR_BASE_URL:-http://100.85.64.117:1234/v1}
     priority: 150
     quota_class: local
-    parallel_slots: 0
+    parallel_slots: 1
     queue_limit: 0
     queue_timeout_seconds: 0
-    models: []
+    allow_agent_runtime: false
+    allow_code_execution: false
+    models:
+      - alias: local/macbook-air-lfm3-omni-2b
+        provider_model: lfm3-omni-2b
+        capabilities: [chat, local_only, low_latency, classification, vision]
+        context_window: 4096
   - name: lmstudio-destroyer
     type: lmstudio
     node_id: destroyer
-    enabled: true
+    enabled: false
     base_url: ${LMSTUDIO_DESTROYER_BASE_URL:-http://destroyer.tailcb8954.ts.net:1234/v1}
     priority: 130
     quota_class: local
@@ -273,7 +356,7 @@ providers:
   - name: lmstudio-destroyer-k2
     type: lmstudio
     node_id: destroyer
-    enabled: true
+    enabled: false
     base_url: http://destroyer.tailcb8954.ts.net:1235/v1
     priority: 120
     quota_class: local
@@ -301,13 +384,49 @@ providers:
   - name: lmstudio-destroyer-ornith
     type: lmstudio
     node_id: destroyer
-    enabled: true
+    enabled: false
     base_url: ${LMSTUDIO_DESTROYER_ORNITH_BASE_URL:-http://destroyer.tailcb8954.ts.net:1236/v1}
     priority: 125
     quota_class: local
     runtime_instance_id: destroyer-ornith
     models:
-      - alias: local/ornith-1.5-35b
+      - alias: local/destroyer-ornith
         provider_model: destroyer-ornith
         capabilities: [chat, reasoning, json, local_only, large_context, hermes_worker]
         context_window: 131072
+
+  # Live-verified 2026-11-27: RyzenAI NPU on xwing (~30 tok/s). Short-task only.
+  # Low-priority auxiliary tier: no reasoning/large_context/code capability and no
+  # full_agent role, so reasoning/coding profiles never default to this runtime.
+  #
+  # The NPU server binds on the xwing host, not inside the router container, so the
+  # default uses host.docker.internal. Override XWING_NPU_BASE_URL when the router
+  # runs outside Docker or the NPU is reached over the tailnet. The runtime/model
+  # identity fields below make this provider valid for signed AssistX projections.
+  - name: npu-xwing-qwen-0.5b
+    type: openai_compatible
+    node_id: xwing
+    runtime_instance_id: xwing-npu-qwen2.5-0.5b
+    runtime_kind: openai_compatible
+    runtime_version: ryzenai-1.4.0
+    enabled: false
+    base_url: ${XWING_NPU_BASE_URL:-http://host.docker.internal:1236/v1}
+    access_urls:
+      - ${XWING_NPU_BASE_URL:-http://host.docker.internal:1236/v1}
+    priority: 250
+    quota_class: local
+    parallel_slots: 1
+    queue_limit: 0
+    queue_timeout_seconds: 0
+    models:
+      - alias: local/xwing-npu-fast
+        provider_model: xwing-npu-qwen2.5-0.5b
+        model_instance_id: xwing-npu-qwen2.5-0.5b-int4
+        artifact_fingerprint: sha256:xwing-npu-qwen2.5-0.5b-int4
+        quantization: int4
+        capabilities: [chat, streaming, json, low_latency, local_only, quick_iteration, classification, compression, memory_constrained, low_concurrency]
+        context_window: 32768
+        max_concurrency: 1
+        recommended_use: [compression, classification, extraction, quick_iteration]
+        worker_mode: auxiliary
+        routing_roles: [auxiliary_llm, classification, compression, extraction]

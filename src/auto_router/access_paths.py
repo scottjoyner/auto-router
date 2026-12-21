@@ -46,6 +46,8 @@ class RuntimeAccessPathSelector:
         self.probe_timeout_seconds = max(float(probe_timeout_seconds), 0.2)
         self._probe_override = probe
         self._paths: dict[str, list[str]] = {}
+        self._path_transports: dict[str, dict[str, str]] = {}
+        self._provider_headers: dict[str, dict[str, str]] = {}
         self._provider_runtime_keys: dict[str, str] = {}
         self._choices: dict[str, AccessPathChoice] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -57,7 +59,25 @@ class RuntimeAccessPathSelector:
                 runtime_id = f"unresolved:{provider.name}"
             self._provider_runtime_keys[provider.name] = runtime_id
             self._locks.setdefault(runtime_id, asyncio.Lock())
-            self._paths[runtime_id] = self._ordered_unique_urls(provider)
+            urls = self._ordered_unique_urls(provider)
+            declared = {
+                str(url).strip().rstrip("/"): str(transport).strip().lower()
+                for url, transport in (provider.access_path_transports or {}).items()
+            }
+            if declared and set(declared) != set(urls):
+                raise ValueError(
+                    f"approved access-path transport metadata must cover every URL "
+                    f"for runtime {runtime_id}"
+                )
+            self._paths[runtime_id] = urls
+            self._path_transports[runtime_id] = declared
+            headers = dict(provider.headers or {})
+            existing_headers = self._provider_headers.get(runtime_id)
+            if existing_headers is not None and existing_headers != headers:
+                raise ValueError(
+                    f"providers for runtime {runtime_id} declare conflicting HTTP headers"
+                )
+            self._provider_headers[runtime_id] = headers
 
     @staticmethod
     def _ordered_unique_urls(provider: ProviderConfig) -> list[str]:
@@ -86,12 +106,16 @@ class RuntimeAccessPathSelector:
                 return cached
 
             urls = self._paths.get(runtime_id) or self._ordered_unique_urls(candidate.provider)
+            headers = self._provider_headers.get(runtime_id, {})
             for base_url in urls:
-                if await self._probe(base_url):
+                if await self._probe(base_url, headers=headers):
                     choice = AccessPathChoice(
                         runtime_instance_id=runtime_id,
                         base_url=base_url,
-                        transport=classify_access_transport(base_url),
+                        transport=(
+                            self._path_transports.get(runtime_id, {}).get(base_url)
+                            or classify_access_transport(base_url)
+                        ),
                         selected_at=now,
                         expires_at=now + self.cache_ttl_seconds,
                     )
@@ -105,7 +129,12 @@ class RuntimeAccessPathSelector:
             retryable=True,
         )
 
-    async def _probe(self, base_url: str) -> bool:
+    async def _probe(
+        self,
+        base_url: str,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> bool:
         if self._probe_override is not None:
             return bool(await self._probe_override(base_url))
         url = f"{base_url.rstrip('/')}/models"
@@ -117,8 +146,12 @@ class RuntimeAccessPathSelector:
         )
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.get(url)
-            return response.status_code < 500
+                response = await client.get(url, headers=headers or None)
+            # Readiness means the model-list endpoint actually accepted the
+            # request. 401/403/404 are not healthy transports: in particular,
+            # Strata's DNS-rebinding guard returns 403 for a missing Host
+            # override and must trigger the next approved path.
+            return 200 <= response.status_code < 300
         except httpx.HTTPError:
             return False
 

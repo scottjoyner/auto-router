@@ -62,6 +62,9 @@ class ProviderConfig(BaseModel):
     enabled: bool = True
     base_url: str
     access_urls: list[str] = Field(default_factory=list)
+    access_path_transports: dict[
+        str, Literal["lan", "tailscale", "loopback", "host_gateway", "local_dns"]
+    ] = Field(default_factory=dict)
     api_key_env: str | None = None
     api_key_file: str | None = None
     priority: int = 100

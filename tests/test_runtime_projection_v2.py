@@ -339,3 +339,49 @@ async def test_routing_metadata_change_requires_new_generation(monkeypatch):
     assert manager.current.generation == 2
     assert state.providers.enabled()[0].worker_mode == "observer_only"
     assert state.providers.enabled()[0].models[0].worker_mode == "observer_only"
+
+
+def test_signed_projection_preserves_explicit_access_path_transport_metadata(
+    monkeypatch,
+):
+    signer = Ed25519PrivateKey.generate()
+    configure_key(monkeypatch, signer)
+    item = provider()
+    lan = "http://host.docker.internal:19190/v1"
+    tailscale = "http://host.docker.internal:19187/v1"
+    item.base_url = lan
+    item.access_urls = [lan, tailscale]
+    item.access_path_transports = {lan: "lan", tailscale: "tailscale"}
+
+    document, converted = validate_projection_document(
+        sign_document(signer, item=item),
+        now_ms=1_010_000,
+    )
+
+    assert document.providers[0].access_path_transports == {
+        lan: "lan",
+        tailscale: "tailscale",
+    }
+    assert converted["providers"][0]["access_path_transports"] == {
+        lan: "lan",
+        tailscale: "tailscale",
+    }
+
+
+def test_signed_projection_rejects_incomplete_access_path_transport_metadata(
+    monkeypatch,
+):
+    signer = Ed25519PrivateKey.generate()
+    configure_key(monkeypatch, signer)
+    item = provider()
+    lan = "http://host.docker.internal:19190/v1"
+    tailscale = "http://host.docker.internal:19187/v1"
+    item.base_url = lan
+    item.access_urls = [lan, tailscale]
+    item.access_path_transports = {lan: "lan"}
+
+    with pytest.raises(ValueError, match="access_path_transports must exactly cover"):
+        validate_projection_document(
+            sign_document(signer, item=item),
+            now_ms=1_010_000,
+        )

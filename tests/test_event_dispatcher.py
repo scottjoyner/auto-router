@@ -1,7 +1,8 @@
 import httpx
 import pytest
 
-from auto_router.event_dispatcher import AssistXEventDispatcher
+from auto_router.event_dispatcher import AssistXEventDispatcher, _build_canonical_envelope
+from auto_router.contracts_shim import EventEnvelope
 from auto_router.event_outbox import EventOutbox, OutboxEvent
 
 
@@ -112,6 +113,43 @@ async def test_dispatcher_canonical_envelope_uses_string_node_id_fallback(monkey
 
     assert results[0].status == "delivered"
     assert captured["json"]["node_id"] == "cerebras"
+
+
+def test_canonical_envelope_emits_typed_task_and_route_links() -> None:
+    envelope = _build_canonical_envelope({
+        "event_id": "event-1",
+        "event_type": "router.route_decision",
+        "source_service": "auto-router",
+        "idempotency_key": "route:req-1",
+        "created_at": "2026-12-09T00:00:00Z",
+        "payload": {"task_id": "task-123", "route_id": "route-456"},
+    })
+
+    assert envelope["links"] == [
+        {"rel": "FOR_TASK", "target_type": "Task", "target_id": "task-123"},
+        {"rel": "FOR_ROUTE", "target_type": "RouteDecision", "target_id": "route-456"},
+    ]
+    canonical = EventEnvelope.model_validate({
+        "schema_version": envelope["schema_version"],
+        "source_repo": envelope["source_repo"],
+        "event_type": envelope["event_type"],
+        "correlation_id": envelope["correlation_id"],
+        "payload": envelope["payload"],
+        "links": envelope["links"],
+    })
+    assert [link.target_type for link in canonical.links] == ["Task", "RouteDecision"]
+
+
+def test_canonical_envelope_emits_empty_link_list_when_unlinked() -> None:
+    envelope = _build_canonical_envelope({
+        "event_id": "event-2",
+        "event_type": "router.service_snapshot.recorded",
+        "source_service": "auto-router",
+        "idempotency_key": "service:node:1",
+        "created_at": "2026-12-09T00:00:00Z",
+        "payload": {},
+    })
+    assert envelope["links"] == []
 
 
 @pytest.mark.asyncio
