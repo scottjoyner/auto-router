@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Iterable
 
 
@@ -51,22 +52,22 @@ def _dict_depth(value: Any) -> int:
 
     A scalar (or non-dict/list leaf) counts as depth 0; each nested dict/list
     adds one level.  The function is iterative to avoid RecursionError on very
-    deep payloads and returns the maximum observed depth.
+    deep payloads and returns the maximum observed depth. Non-finite decoded
+    numeric values return the over-depth sentinel to reject non-JSON arguments.
     """
     stack: list[tuple[Any, int]] = [(value, 0)]
     max_depth = 0
     while stack:
         node, depth = stack.pop()
-        if isinstance(node, dict):
+        if isinstance(node, (dict, list)):
             max_depth = max(max_depth, depth + 1)
-            for child in node.values():
-                if isinstance(child, (dict, list)):
-                    stack.append((child, depth + 1))
-        elif isinstance(node, list):
-            max_depth = max(max_depth, depth + 1)
-            for child in node:
-                if isinstance(child, (dict, list)):
-                    stack.append((child, depth + 1))
+            if max_depth > MAX_ARGUMENT_NESTING_DEPTH:
+                return MAX_ARGUMENT_NESTING_DEPTH + 1
+            children = node.values() if isinstance(node, dict) else node
+            for child in children:
+                stack.append((child, depth + 1))
+        elif isinstance(node, float) and not math.isfinite(node):
+            return MAX_ARGUMENT_NESTING_DEPTH + 1
     return max_depth
 
 

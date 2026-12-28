@@ -201,3 +201,37 @@ def test_nested_value_at_boundary_is_accepted() -> None:
         "tool_calls": [{"name": "read_file", "arguments": args}],
     })
     assert result["passed"] is True
+
+
+def test_non_finite_floats_in_list_argument_are_malformed():
+    for value in (float("nan"), float("inf"), -float("inf")):
+        result = grade_tool_call_probe({
+            "probe_id": "malformed_arguments",
+            "expected_tools": ["read_file"],
+            "tool_calls": [{"name": "read_file", "arguments": {"items": [value]}}],
+        })
+        assert result["passed"] is False
+        assert "malformed_arguments" in result["failures"]
+
+
+def test_non_finite_decoded_and_json_text_arguments_are_malformed():
+    for arguments in ({"v": float("nan")}, {"nested": {"v": float("inf")}},
+                      '{"v": NaN}', '{"items":[Infinity]}', '{"v":1e999}'):
+        result = grade_tool_call_probe({
+            "probe_id": "malformed_arguments",
+            "expected_tools": ["read_file"],
+            "tool_calls": [{"name": "read_file", "arguments": arguments}],
+        })
+        assert result["passed"] is False
+        assert "malformed_arguments" in result["failures"]
+
+
+def test_finite_nested_json_arguments_are_accepted():
+    for arguments in ({"items": [0.0, -1.25, 2, True, None]},
+                      '{"items":[0.0,-1.25,2,true,null]}'):
+        result = grade_tool_call_probe({
+            "probe_id": "malformed_arguments",
+            "expected_tools": ["read_file"],
+            "tool_calls": [{"name": "read_file", "arguments": arguments}],
+        })
+        assert "malformed_arguments" not in result["failures"]
