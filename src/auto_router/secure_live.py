@@ -9,10 +9,41 @@ idempotency, iterator-final streaming accounting, and claim-scoped inference aut
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
 
-from fastapi.routing import APIRoute, iter_route_contexts
+from fastapi.routing import APIRoute
 from starlette.routing import Mount, WebSocketRoute
 from auto_router.security import require_admin
+
+try:
+    # FastAPI >=0.137.2 exposes the supported effective-route view.
+    from fastapi.routing import iter_route_contexts
+except ImportError:
+    @dataclass(frozen=True)
+    class _FlatRouteContext:
+        """Context-shaped view of a materialized FastAPI <0.137.2 route."""
+
+        route: Any
+        starlette_route: Any
+        path: str | None
+        path_regex: re.Pattern[str] | None
+
+    def _iter_flat_route_contexts(routes: Iterable[Any]) -> Iterable[_FlatRouteContext]:
+        # Older FastAPI expands included routers into flat, prefixed routes at
+        # include_router() time, so the top-level route list is already the
+        # effective inventory. Keep the same context contract as newer
+        # FastAPI; the audit below still fails closed on unverifiable routes.
+        for route in routes:
+            yield _FlatRouteContext(
+                route=route,
+                starlette_route=route,
+                path=getattr(route, "path", None),
+                path_regex=getattr(route, "path_regex", None),
+            )
+
+    iter_route_contexts = _iter_flat_route_contexts
 
 import auto_router.main_live as main_live_module
 from auto_router.executor_auth import install_executor_inference_auth
@@ -24,9 +55,10 @@ def assert_mounted_admin_guards(application) -> None:
     """Fail ASGI import when any effective admin route can evade auth.
 
     FastAPI >=0.137 preserves included routers as lazy _IncludedRouter entries
-    without .path. Use the supported iter_route_contexts() effective view;
-    never assume application.routes is a flat list of APIRoute objects.
-    No HTTP request, lifespan, network access or handler invocation occurs.
+    without .path. Use the supported iter_route_contexts() effective view when
+    available, with a flat-list fallback for older FastAPI; never assume
+    application.routes is a flat list of APIRoute objects. No HTTP request,
+    lifespan, network access or handler invocation occurs.
     """
     contexts = list(iter_route_contexts(application.routes))
     if not 0 < len(contexts) <= 1024:

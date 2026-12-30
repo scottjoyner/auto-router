@@ -19,6 +19,8 @@ services:
       AUTO_ROUTER_PROVIDER_CONFIG: /app/config/providers.yaml
       AUTO_ROUTER_POLICY_CONFIG: /app/config/policies.yaml
       AUTO_ROUTER_AGENT_CONFIG: /app/config/agent_workers.yaml
+      # RyzenAI NPU on the Docker host (xwing), not inside the router container.
+      XWING_NPU_BASE_URL: ${XWING_NPU_BASE_URL:-http://host.docker.internal:1236/v1}
       AUTO_ROUTER_CONTEXT_CONFIG: ${AUTO_ROUTER_CONTEXT_CONFIG:-http://assistx-api:8000/api/router/context-projection}
       AUTO_ROUTER_REDIS_URL: redis://redis:6379/0
       AUTO_ROUTER_DATABASE_URL: sqlite:////data/router.sqlite3
@@ -57,6 +59,8 @@ services:
       - ./config:/app/config:ro
       - ./data:/data
       - ./artifacts:/artifacts
+      # Local-only provider credentials are supplied out of band. Never commit token bytes.
+      - ${AUTO_ROUTER_PROVIDER_SECRETS_DIR:-./provider-secrets}:/run/provider-secrets:ro
       # service_scanner.discover_tailnet_lmstudio_services() shells out to
       # `tailscale status --json`, so the CLI binary must be reachable inside the
       # container. The daemon socket is deliberately NOT mounted: nothing reads it,

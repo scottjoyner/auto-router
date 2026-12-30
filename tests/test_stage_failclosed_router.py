@@ -24,7 +24,7 @@ def isolated_inspect(*, network="none", readonly=True, mounts=None, ports=None):
     }
 
 
-def test_deployment_command_never_connects_to_fleet(monkeypatch):
+def test_deployment_command_never_connects_to_fleet(monkeypatch, tmp_path):
     commands = []
 
     def fake_docker(*args, **kwargs):
@@ -38,6 +38,10 @@ def test_deployment_command_never_connects_to_fleet(monkeypatch):
 
     monkeypatch.setattr(module, "docker", fake_docker)
     monkeypatch.setattr(module, "get_inspect", nonexistent)
+    # Hermetic stage root: no credential .env, offline fixture present.
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "providers.reconciliation.yaml").write_text("")
     module.deploy()
     run = next(c for c in commands if c[0] == "run")
     assert "--network" in run and run[run.index("--network") + 1] == "none"

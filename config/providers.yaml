@@ -70,17 +70,18 @@ providers:
         capabilities: [chat, streaming, json, low_latency, local_only, quick_iteration, reasoning, hermes_worker]
         context_window: 262144
 
-  # Active Deathstar RX 480 LFM3 Omni BF16 (FP16) runtime. It is a dedicated
-  # bare llama.cpp Vulkan server, not LM Studio: /v1/models lists only the
-  # resident model. One slot, no queue, max trained 128K context (model config
-  # and GGUF metadata; model card lists 32K). The provider name and server
-  # legacy alias are retained for compatibility; the MacBook Air Q8_0 Omni
-  # lane is for image work (its LM Studio API rejects audio input).
-  # Agent/tool execution stays separately gated.
+  # Active Deathstar RX 480 LFM3-1.7B Q8 runtime (256K KV-q8 lane).
+  # Live-verified 2026-12-29: /v1/models lists deathstar-lfm3-1.7b-q8-rx480,
+  # n_ctx 262144, Q8_0, text-only; KV cache q8_0 with flash-attn on (drop-in
+  # 97-lfm3-256k-kvq8-20261229.conf). It is a dedicated bare llama.cpp Vulkan
+  # server, not LM Studio: one slot, no queue. The provider name and server
+  # legacy alias are retained for compatibility. Agent/tool execution stays
+  # separately gated. Record: knowledge
+  # 10-Infrastructure/services/deathstar-256k-kvq8-2026-12-29.md.
   - name: llama-cpp-deathstar-omni-q8
     type: llama_cpp
     node_id: deathstar
-    runtime_instance_id: deathstar-rx480-lfm3-omni-2b-bf16-128k-20261221
+    runtime_instance_id: deathstar-rx480-lfm3-1.7b-q8-256k-20261229
     runtime_kind: llama.cpp
     runtime_version: "0.7.0-dev (build 0, commit unknown)"
     headless: true
@@ -96,17 +97,20 @@ providers:
     allow_agent_runtime: false
     allow_code_execution: false
     models:
-      - alias: local/deathstar-lfm3-omni-2b-bf16
-        provider_model: deathstar-lfm3-omni-2b-bf16-rx480
-        model_instance_id: deathstar-rx480-lfm3-omni-2b-bf16-20261221
-        artifact_fingerprint: sha256:58a6d91f532e4685336ec90699d425f89f61bffa1b0bc685bf7ae9e09f72efff
-        quantization: BF16
+      - alias: local/deathstar-lfm3-1.7b-q8-rx480
+        provider_model: deathstar-lfm3-1.7b-q8-rx480
+        model_instance_id: deathstar-rx480-lfm3-1.7b-q8-256k-20261229
+        artifact_fingerprint: sha256:8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
+        quantization: Q8_0
         capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification, compression, large_context]
-        context_window: 128000
+        context_window: 262144
 
   # Qualified Strata Qwen4 endpoints. Docker reaches the host-loopback
   # APIs through private docker0 bridge proxies; Host override satisfies
   # Strata's DNS-rebinding guard without exposing the APIs on the LAN.
+  # Live-verified 2026-12-29: :19185 serves qwen4-35b-a3b-balanced at 262144
+  # context (api-balanced-256k.json, parallel 4 / queue 4 / 60s); tailscale
+  # :8452 responds with the DNS-rebinding guard active (Host override works).
   - name: strata-r9700
     type: openai_compatible
     node_id: x1-370
@@ -132,16 +136,21 @@ providers:
     allow_code_execution: false
     models:
       - alias: local/strata-qwen4-r9700
-        provider_model: qwen4-35b-a3b-compact
-        model_instance_id: x1-r9700-qwen4-35b-a3b-compact-20261207
-        quantization: Q4_Lite+PLE_Q8_0
+        provider_model: qwen4-35b-a3b-balanced
+        model_instance_id: x1-r9700-qwen4-35b-a3b-balanced-20261229
         capabilities: [chat, streaming, code, json, local_only, reasoning, large_context, hermes_worker]
-        context_window: 196608
+        context_window: 262144
         worker_mode: primary
         routing_roles: [full_agent, reasoning, coding, long_context]
         allow_agent_runtime: true
         allow_code_execution: false
 
+  # xwing Strata Qwen4 lane. Endpoint live-verified 2026-12-29 at
+  # http://100.108.99.47:1234/v1 (serves strata/qwen4-35b-a3b-compact at
+  # 65536 context). The docker0-proxy indirection (:19190/:19187) was
+  # removed: nothing listens on those ports on x1-370 anymore. The lane is
+  # flaky (cudaMalloc OOM under concurrent load); recover with
+  # `systemctl --user reset-failed xwing-strata-qwen4.service && start`.
   - name: strata-xwing
     type: openai_compatible
     node_id: xwing
@@ -149,15 +158,11 @@ providers:
     runtime_kind: strata
     headless: true
     enabled: true
-    base_url: ${STRATA_XWING_BASE_URL:-http://host.docker.internal:19190/v1}
+    base_url: ${STRATA_XWING_BASE_URL:-http://100.108.99.47:1234/v1}
     access_urls:
-      - http://host.docker.internal:19190/v1
-      - http://host.docker.internal:19187/v1
+      - http://100.108.99.47:1234/v1
     access_path_transports:
-      http://host.docker.internal:19190/v1: lan
-      http://host.docker.internal:19187/v1: tailscale
-    headers:
-      Host: "127.0.0.1"
+      http://100.108.99.47:1234/v1: tailscale
     priority: 75
     quota_class: local
     parallel_slots: 4

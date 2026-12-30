@@ -224,7 +224,7 @@ def sync_live_models_to_providers(state: Any) -> int:
     changed = 0
     providers = list(registry.providers)
     for idx, provider in enumerate(providers):
-        if provider.type != "lmstudio":
+        if not provider.enabled or provider.type != "lmstudio":
             continue
         snap = live.get(provider.name) or live.get(provider.id)
         if snap is None or not snap.ok:
@@ -320,19 +320,13 @@ async def merge_discovered_lmstudio_providers(state: Any, provider_name: str | N
     for provider in discovered:
         key = provider.name.strip().lower()
         if key in index_by_name:
-            idx = index_by_name[key]
-            current = providers[idx]
-            providers[idx] = current.model_copy(
-                update={
-                    "enabled": bool(current.enabled or provider.enabled),
-                    "base_url": provider.base_url or current.base_url,
-                    "node_id": provider.node_id or current.node_id,
-                    "priority": min(getattr(current, "priority", 100), getattr(provider, "priority", 100)),
-                }
-            )
-        else:
-            providers.append(provider)
-            index_by_name[key] = len(providers) - 1
+            # Discovery is an observation, not authority to re-enable a
+            # configured provider or change its endpoint/identity/priority.
+            # In particular, rewriting base_url could send configured
+            # credentials to a different discovered service.
+            continue
+        providers.append(provider)
+        index_by_name[key] = len(providers) - 1
         changed += 1
     registry.providers = providers
     return changed

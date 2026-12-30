@@ -1,8 +1,7 @@
 revision: assistx-bootstrap
 source: assistx:projection
 metadata:
-  note: Example projection consumed by auto-router before Neo4j sync is wired in.
-  flash_start_node: cerebras-wse3
+  note: Strict-offline bootstrap projection; hosted inference lanes are intentionally absent.
   service_registry_source: bootstrap; later should be emitted by AssistX/Neo4j from Service nodes and optional node probes.
 services:
   - service_id: auto-router.dashboard
@@ -132,7 +131,7 @@ nodes:
     can_use_free_api: false
     running: true
     capabilities: [gpu_accelerated, fast_inference, low_latency]
-    detail: RX 480 8GB; supervised LFM3 Omni 2B BF16 on Vulkan0, 128K context, one slot
+    detail: RX 480 8GB; supervised LFM3-1.7B Q8_0 on Vulkan0, 256K context (KV q8_0, FA on), one slot
     services:
       - service_id: deathstar.lmstudio
         name: Legacy Deathstar LM Studio
@@ -145,14 +144,14 @@ nodes:
         detail: Legacy :1234 endpoint is unreachable and is not admitted for inference
         priority: 90
       - service_id: deathstar.lfm3.omni.q8
-        name: Deathstar LFM3 Omni 2B BF16
+        name: Deathstar LFM3-1.7B Q8
         url: http://100.78.106.121:1236/v1
         health_url: http://100.78.106.121:1236/v1/models
         service_type: openai_compatible_api
         node_id: deathstar
         status: online
-        tags: [local_llm, llama_cpp, openai_compatible, lfm3, low_latency, multimodal]
-        detail: Supervised RX480 Vulkan0 runtime; BF16 weights; 128000 context; parallel 1
+        tags: [local_llm, llama_cpp, openai_compatible, lfm3, low_latency, hermes_worker]
+        detail: Supervised RX480 Vulkan0 runtime; LFM3-1.7B Q8_0 weights; 262144 context (KV q8_0, FA on); parallel 1
         priority: 10
       - service_id: deathstar.neo4j.browser
         name: Deathstar Neo4j Browser
@@ -181,26 +180,6 @@ nodes:
         tags: [paperclip, agents]
         detail: Current approved release path for non-realtime agent dispatch
         priority: 50
-  - node_id: cerebras-wse3
-    display_name: Cerebras WSE-3 Flash Planning Node
-    lane: free_api
-    local: false
-    can_use_free_api: true
-    running: true
-    capabilities: [flash_planning, low_latency, reasoning, code, json, tool_use]
-    detail: OpenAI-compatible Cerebras inference lane for instant draft/planning starts
-    services:
-      - service_id: cerebras.api
-        name: Cerebras Inference API
-        url: https://api.cerebras.ai/v1
-        health_url: https://api.cerebras.ai/v1/models
-        service_type: inference_api
-        node_id: cerebras-wse3
-        provider: cerebras
-        status: unknown
-        tags: [free_api, cerebras, flash_start, openai_compatible]
-        detail: WSE-3 backed OpenAI-compatible API endpoint
-        priority: 5
 providers:
   - provider: lmstudio-r2d2
     node_id: x1-370
@@ -271,19 +250,19 @@ providers:
     can_use_free_api: false
     free_api_credits: null
     blocked: false
-    capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification, compression, large_context]
-    detail: Supervised RX480 LFM3 Omni 2B BF16; 128K context; one in-flight request; tool effects remain separately authorized
+    capabilities: [chat, streaming, json, local_only, low_latency, quick_iteration, classification, compression, hermes_worker, large_context]
+    detail: Supervised RX480 LFM3-1.7B Q8_0; 256K context (KV q8_0, FA on); one in-flight request; tool effects remain separately authorized
     services:
       - service_id: provider.llama-cpp-deathstar-omni-q8.api
-        name: Deathstar LFM3 Omni 2B BF16 API
+        name: Deathstar LFM3-1.7B Q8 API
         url: http://100.78.106.121:1236/v1
         health_url: http://100.78.106.121:1236/v1/models
         service_type: openai_compatible_api
         node_id: deathstar
         provider: llama-cpp-deathstar-omni-q8
         status: online
-        tags: [llama_cpp, local_llm, lfm3, low_latency, multimodal]
-        detail: Provider URL for the supervised Deathstar RX480 BF16 runtime
+        tags: [llama_cpp, local_llm, lfm3, low_latency, hermes_worker]
+        detail: Provider URL for the supervised Deathstar RX480 LFM3-1.7B Q8 runtime
         priority: 10
   - provider: lmstudio-beelink-ryzen-7-mini-pc
     node_id: beelink-ryzen-7-mini-pc
@@ -307,60 +286,3 @@ providers:
         tags: [lmstudio, local_llm, hermes_worker]
         detail: Provider URL used by auto-router
         priority: 32
-  - provider: groq
-    lane: free_api
-    local: false
-    can_use_free_api: true
-    free_api_credits: null
-    blocked: false
-    detail: free cloud lane
-    services:
-      - service_id: groq.api
-        name: Groq API
-        url: https://api.groq.com/openai/v1
-        health_url: https://api.groq.com/openai/v1/models
-        service_type: inference_api
-        provider: groq
-        status: unknown
-        tags: [free_api, openai_compatible]
-        detail: Hosted fast-free inference endpoint
-        priority: 12
-  - provider: cerebras
-    node_id: cerebras-wse3
-    lane: free_api
-    local: false
-    can_use_free_api: true
-    free_api_credits: 1000000
-    blocked: false
-    aliases: [cerebras/flash-reasoner, cerebras/glm-4.7-preview, auto/flash-start]
-    capabilities: [chat, streaming, json, code, reasoning, low_latency, flash_planning, tool_use]
-    detail: WSE-3 backed free API lane for flash-start planning, first-pass decomposition, and instant backlog triage
-    services:
-      - service_id: provider.cerebras.api
-        name: Cerebras Provider API
-        url: https://api.cerebras.ai/v1
-        health_url: https://api.cerebras.ai/v1/models
-        service_type: inference_api
-        node_id: cerebras-wse3
-        provider: cerebras
-        status: unknown
-        tags: [free_api, cerebras, flash_start]
-        detail: Provider URL used by auto-router
-        priority: 5
-  - provider: openrouter
-    lane: blocked
-    local: false
-    can_use_free_api: false
-    free_api_credits: 0
-    blocked: true
-    detail: disabled pending context sync
-    services:
-      - service_id: openrouter.api
-        name: OpenRouter API
-        url: https://openrouter.ai/api/v1
-        service_type: inference_api
-        provider: openrouter
-        status: blocked
-        tags: [brokered_free, openai_compatible]
-        detail: Disabled pending context sync
-        priority: 90

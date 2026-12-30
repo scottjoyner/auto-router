@@ -39,5 +39,27 @@ entries:
     # local/destroyer-36b alias still names the 1B checkpoint, so the alias
     # ownership decision is tracked here rather than closed. The gate clock is
     # no longer frozen at 2026-10-04, so this is a real deadline.
+    # Re-reviewed 2026-12-29/30 during the origin/main merge: destroyer is
+    # unreachable (its LM Studio endpoint did not answer the bounded probe),
+    # the registry still maps local/destroyer-36b -> k2-1b, and the
+    # alias-ownership decision (destroyer 1B vs xwing 36B) remains open.
+    # Still unfixed, so the deadline rolls forward on the same cadence.
     owner: scott
-    review_by: 2026-12-28
+    review_by: 2027-01-28
+
+  # LM Studio on deathstar (:1234) answers /v1/models but currently loads no
+  # model at all (verified 2026-12-29/30: empty list), so the advertised 0.8b
+  # checkpoint is load/unload churn, not a rename. The lane is disabled
+  # (enabled=false); deathstar inference runs on the separate :1236 llama.cpp
+  # Q8_0 provider. Resolve by loading the model when the lane is revisited,
+  # or delete the entry if the lane is retired.
+  - provider: lmstudio-deathstar
+    model: qwen3.5-0.8b-claude-4.6-opus-reasoning-distilled
+    churn: true
+    reason: >-
+      The host loads and unloads this model in LM Studio; it is currently
+      unloaded (empty /v1/models), so the registry entry is stale until the
+      lane is revisited. The provider is disabled; the active deathstar lane
+      is the :1236 llama.cpp Q8_0 runtime.
+    owner: scott
+    review_by: 2027-01-28

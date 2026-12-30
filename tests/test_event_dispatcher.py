@@ -67,7 +67,42 @@ async def test_dispatcher_marks_success_delivered(monkeypatch, tmp_path) -> None
 
 
 @pytest.mark.asyncio
-async def test_dispatcher_marks_409_delivered(monkeypatch, tmp_path) -> None:
+async def test_dispatcher_prefers_scoped_internal_service_token(monkeypatch, tmp_path):
+    outbox = EventOutbox(f"sqlite:///{tmp_path / 'router.sqlite3'}")
+    outbox.enqueue(
+        OutboxEvent(
+            event_type="router.service_snapshot.recorded",
+            idempotency_key="service:internal-token:1:online",
+            payload={"service_id": "internal-token"},
+        )
+    )
+    captured = {}
+
+    async def fake_post(self, url, json, **kwargs):
+        captured.update(kwargs)
+        return httpx.Response(202, json={"ok": True})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    dispatcher = AssistXEventDispatcher(
+        outbox,
+        # The hardened scoped transport pins the private Compose origin.
+        sink_url="http://assistx-api:8000/api/events",
+        basic_auth_user="operator",
+        basic_auth_pass="must-not-be-sent",
+        service_token="synthetic-service-token",
+    )
+
+    result = await dispatcher.dispatch_pending()
+
+    assert result[0].status == "delivered"
+    assert captured["headers"] == {
+        "X-AssistX-Internal-Token": "synthetic-service-token"
+    }
+    assert captured["auth"] is None
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_dead_letters_409_idempotency_conflict(monkeypatch, tmp_path) -> None:
     outbox = EventOutbox(f"sqlite:///{tmp_path / 'router.sqlite3'}")
     outbox.enqueue(
         OutboxEvent(
@@ -85,8 +120,11 @@ async def test_dispatcher_marks_409_delivered(monkeypatch, tmp_path) -> None:
 
     results = await dispatcher.dispatch_pending()
 
-    assert results[0].status == "delivered"
-    assert outbox.summary()["delivered"] == 1
+    assert results[0].status == "dead_letter"
+    assert results[0].delivered is False
+    assert results[0].status_code == 409
+    assert outbox.summary()["dead_letter"] == 1
+    assert outbox.summary()["delivered"] == 0
 
 
 @pytest.mark.asyncio
@@ -150,6 +188,41 @@ def test_canonical_envelope_emits_empty_link_list_when_unlinked() -> None:
         "payload": {},
     })
     assert envelope["links"] == []
+
+
+def test_canonical_envelope_uses_stable_correlation_and_typed_links() -> None:
+    from auto_router.event_dispatcher import _build_canonical_envelope
+    import uuid
+
+    event = {
+        "event_id": "stable-event-123",
+        "idempotency_key": "stable-key-123",
+        "event_type": "router.route_decision",
+        "source_service": "auto-router",
+        "created_at": 1796414037,
+        "payload": {"task_id": "task-7", "route_id": "route-9"},
+    }
+    first = _build_canonical_envelope(event)
+    second = _build_canonical_envelope(event)
+
+    assert first["correlation_id"] == second["correlation_id"]
+    uuid.UUID(first["correlation_id"])
+    assert first["links"] == [
+        {"rel": "FOR_TASK", "target_type": "Task", "target_id": "task-7"},
+        {"rel": "FOR_ROUTE", "target_type": "RouteDecision", "target_id": "route-9"},
+    ]
+
+
+def test_canonical_envelope_preserves_valid_correlation_id() -> None:
+    from auto_router.event_dispatcher import _build_canonical_envelope
+    expected = "d8d64f4a-64df-45cc-967f-4b39bbadfbd7"
+    event = {
+        "event_id": "stable-event-456",
+        "idempotency_key": "stable-key-456",
+        "event_type": "router.synthetic",
+        "payload": {"correlation_id": expected},
+    }
+    assert _build_canonical_envelope(event)["correlation_id"] == expected
 
 
 @pytest.mark.asyncio

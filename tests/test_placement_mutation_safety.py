@@ -92,15 +92,18 @@ def test_mutating_admin_routes_require_auth_dependency():
 
 def test_mutating_admin_routes_deny_unauthenticated_http():
     # In-process ASGI only: no request reaches a live router or fleet endpoint.
+    # Plain TestClient (no lifespan): the 401 property comes from the auth
+    # dependency, and skipping lifespan keeps the test hermetic against a
+    # developer-local .env, whose database_url must never be written here.
     from fastapi.testclient import TestClient
 
     from auto_router.main import app
 
-    with TestClient(app) as client:
-        for path in ("/admin/load", "/admin/circuits/reset",
-                     "/admin/circuits/reset/unit-test"):
-            response = client.post(path)
-            assert response.status_code == 401, path
+    client = TestClient(app)
+    for path in ("/admin/load", "/admin/circuits/reset",
+                 "/admin/circuits/reset/unit-test"):
+        response = client.post(path)
+        assert response.status_code == 401, path
 
 def test_all_readonly_admin_routes_require_auth_and_deny_anonymous_http():
     from fastapi.testclient import TestClient

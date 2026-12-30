@@ -9,7 +9,7 @@ and return it from the claim-status resource before this can be enabled.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from typing import Any
 
 
@@ -39,6 +39,44 @@ def _identity(value: Any, *, origin: str) -> tuple[str, str]:
     ):
         raise OwnerBindingError(f"{origin} canonical owner identity invalid")
     return issuer, subject
+
+
+def establish_verified_owner(
+    scope: MutableMapping[str, Any],
+    claims: Mapping[str, Any],
+    active_claim: Mapping[str, Any],
+) -> dict[str, str]:
+    """Populate ASGI owner state only from an authenticated AssistX live-claim response.
+
+    The executor JWT is not its own human-principal authority. The caller must
+    obtain ``active_claim`` from the service-authenticated AssistX claim-status
+    endpoint and validate its task/claim/agent/generation/lease fields first.
+    Conflicting middleware state is rejected rather than overwritten.
+    """
+    if not owner_binding_required():
+        return {}
+    if active_claim.get("active") is not True:
+        raise OwnerBindingError("AssistX active claim is not authorized")
+    issued = _identity(claims, origin="signed token")
+    live = _identity(active_claim, origin="AssistX claim status")
+    if issued != live:
+        raise OwnerBindingError("AssistX claim owner no longer matches executor token")
+    state = scope.get("state")
+    if state is None:
+        state = {}
+        scope["state"] = state
+    if not isinstance(state, MutableMapping):
+        raise OwnerBindingError("verified gateway owner state is unavailable")
+    principal = {
+        "owner_issuer": live[0],
+        "owner_subject": live[1],
+        "authenticated": True,
+    }
+    existing = state.get("verified_owner")
+    if existing is not None and existing != principal:
+        raise OwnerBindingError("existing verified owner conflicts with AssistX claim authority")
+    state["verified_owner"] = principal
+    return bound_principal(scope, claims)
 
 
 def bound_principal(scope: Mapping[str, Any], claims: Mapping[str, Any]) -> dict[str, str]:

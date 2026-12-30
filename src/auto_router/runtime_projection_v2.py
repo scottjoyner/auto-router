@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hmac
 import json
@@ -14,7 +15,6 @@ from pydantic import BaseModel, Field
 from auto_router import runtime_projection as legacy
 from auto_router.models import ProviderConfig
 
-
 _ALGORITHM = "Ed25519"
 _DEFAULT_KEY_ID = "assistx-runtime-projection-v1"
 _INTERNAL_COMPAT_SECRET = "auto-router-ed25519-projection-wrapper"
@@ -28,6 +28,9 @@ class RuntimeProjectionDocument(BaseModel):
     generated_at_ms: int = Field(gt=0)
     expires_at_ms: int = Field(gt=0)
     providers: list[ProviderConfig] = Field(min_length=1)
+    # Names owned by this signed AssistX projection. Other bootstrap providers
+    # remain untouched; prior managed names are retired on the next generation.
+    managed_provider_names: list[str] | None = None
     checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
     signature_algorithm: Literal["Ed25519"] = "Ed25519"
     signature_key_id: str = Field(min_length=1, max_length=200)
@@ -137,6 +140,24 @@ def validate_projection_document(
     except Exception as exc:
         raise ValueError("runtime projection Ed25519 signature mismatch") from exc
 
+    managed_names = document.managed_provider_names
+    if managed_names is not None:
+        if (
+            not managed_names
+            or len(managed_names) > 256
+            or any(
+                not name
+                or name != name.strip()
+                or len(name) > 200
+                for name in managed_names
+            )
+            or len(set(managed_names)) != len(managed_names)
+        ):
+            raise ValueError("managed_provider_names must be unique, non-empty provider names")
+        projected_names = {provider.name for provider in document.providers}
+        if not projected_names.issubset(set(managed_names)):
+            raise ValueError("every projected provider must be inside managed_provider_names")
+
     converted = _legacy_payload(payload)
     legacy.validate_projection_document(
         converted,
@@ -149,12 +170,24 @@ def validate_projection_document(
 class RuntimeProjectionManager(legacy.RuntimeProjectionManager):
     """Apply schema-v2 Ed25519 projections while retaining proven swap mechanics."""
 
+    def __init__(self, state: Any) -> None:
+        super().__init__(state)
+        self.current_managed_provider_names: set[str] = set()
+        self._scope_apply_lock = asyncio.Lock()
+
     def _secret(self) -> str:
         # Used only by the internal schema-v1 compatibility payload after the
         # external Ed25519 signature has already been verified.
         return _INTERNAL_COMPAT_SECRET
 
     async def apply(self, payload: dict[str, Any]) -> dict[str, Any]:
+        # Scope reconciliation reads the previous managed-name set. Serialize
+        # the whole v2 operation so concurrent generations cannot merge from
+        # stale registry state and accidentally resurrect a retired provider.
+        async with self._scope_apply_lock:
+            return await self._apply_serial(payload)
+
+    async def _apply_serial(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.last_attempt_at_ms = int(legacy.time.time() * 1000)
         document, converted = validate_projection_document(payload)
 
@@ -180,12 +213,45 @@ class RuntimeProjectionManager(legacy.RuntimeProjectionManager):
                         "runtime projection generation must advance exactly by one"
                     )
 
+        managed_names = document.managed_provider_names
+        if managed_names is not None:
+            # Preserve bootstrap providers outside the signed ownership scope.
+            # Remove both the new scope and the previous generation's scope so
+            # an explicitly retired managed provider cannot linger forever.
+            current_registry = (
+                self.current.providers
+                if self.current is not None
+                else getattr(self.state, "providers", None)
+            )
+            existing = list(getattr(current_registry, "providers", []) or [])
+            incoming = list(document.providers)
+            incoming_names = {provider.name for provider in incoming}
+            replaced_names = set(managed_names) | self.current_managed_provider_names
+            preserved = [
+                provider.model_copy(update={"enabled": False})
+                for provider in existing
+                if provider.name not in replaced_names
+                and provider.name not in incoming_names
+            ]
+            scoped_payload = dict(payload)
+            scoped_payload["providers"] = [
+                provider.model_dump(mode="json")
+                for provider in [*preserved, *incoming]
+            ]
+            # The outer Ed25519 signature authenticates the original signed
+            # scope. Rebuild only the private v1 compatibility envelope used
+            # internally by the legacy atomic-swap implementation.
+            converted = _legacy_payload(scoped_payload)
+
         result = await super().apply(converted)
         if self.current is not None and self.current.generation == document.generation:
             self.current.checksum = document.checksum
             self.current.revision = document.revision
             self.current.generated_at_ms = document.generated_at_ms
             self.current.expires_at_ms = document.expires_at_ms
+            self.current_managed_provider_names = (
+                set(managed_names) if managed_names is not None else set()
+            )
         return {
             **result,
             **self.status(),

@@ -113,6 +113,11 @@ jobs:
       AUTO_ROUTER_PROJECTION_PUBLIC_KEY_FILE: /dev/null
     steps:
       - uses: actions/checkout@v4
+      - name: Prepare integration data bind mount
+        # The override bind-mounts ./data-integration:/data into a uid-1000
+        # container. Make it writable before compose starts so sqlite can
+        # create its file; a host root-owned directory made earlier CI fail.
+        run: mkdir -p data-integration && chmod a+rwx data-integration
       - name: Build and start strict-offline router + redis
         run: docker compose -f docker-compose.yml -f docker-compose.integration.yml up -d --build
       - name: Wait for health

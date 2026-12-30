@@ -40,15 +40,18 @@ def _build_canonical_envelope(event: dict[str, Any]) -> dict[str, Any]:
     """
     payload = event.get("payload", {})
     # correlation_id is REQUIRED on every emitted envelope (contract enforcement,
-    # LLD §2). Generate a valid UUID if the outbox event did not carry one.
+    # LLD §2). A fallback must be stable across retries: random IDs create a new
+    # TraceGroup every time an event is replayed after a transient failure.
     correlation_id = payload.get("correlation_id")
-    if not correlation_id:
-        correlation_id = str(uuid.uuid4())
-    else:
-        try:
-            uuid.UUID(correlation_id)
-        except (ValueError, AttributeError, TypeError):
-            correlation_id = str(uuid.uuid4())
+    try:
+        correlation_id = str(uuid.UUID(str(correlation_id)))
+    except (ValueError, AttributeError, TypeError):
+        stable_event_key = str(event.get("event_id") or event.get("idempotency_key") or "")
+        if not stable_event_key:
+            raise ValueError("outbox event requires a stable event or idempotency ID")
+        correlation_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL, f"auto-router:assistx-event:{stable_event_key}"
+        ))
     task_id = payload.get("task_id")
     route_id = payload.get("route_id")
 
@@ -179,10 +182,16 @@ class AssistXEventDispatcher:
         event_id = str(event["event_id"])
         envelope = _build_canonical_envelope(event)
         try:
+            headers = (
+                {"X-AssistX-Internal-Token": self.service_token}
+                if self.service_token
+                else None
+            )
             response = await client.post(
                 str(self.sink_url),
                 json=envelope,
-                auth=self.basic_auth,
+                headers=headers,
+                auth=None if self.service_token else self.basic_auth,
             )
         except Exception:
             # Transport exception details may contain sensitive sink URLs,
@@ -211,7 +220,7 @@ class AssistXEventDispatcher:
                 error=error,
             )
 
-        if 200 <= response.status_code < 300 or response.status_code == 409:
+        if 200 <= response.status_code < 300:
             self.outbox.mark_delivered(event_id)
             return DispatchResult(
                 event_id=event_id,
@@ -221,7 +230,9 @@ class AssistXEventDispatcher:
                 status_code=response.status_code,
             )
 
-        retry = response.status_code in {408, 409, 425, 429, 500, 502, 503, 504}
+        # AssistX uses 409 for an idempotency-key/payload conflict. It is not
+        # proof of successful duplicate delivery; only a 2xx response is accepted.
+        retry = response.status_code in {408, 425, 429, 500, 502, 503, 504}
         if int(event.get("attempts") or 0) + 1 >= self.max_attempts:
             retry = False
         # Do not persist or expose upstream-controlled response text in the
