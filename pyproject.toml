@@ -14,7 +14,9 @@ dependencies = [
   "redis>=5.0.0",
   "jinja2>=3.1.6",
   "prometheus-client>=0.20.0",
-  "opentelemetry-api>=1.20.0",
+  # 1.46.0 removes positional logger arguments used by FastAPI telemetry.
+  # Keep the deployed compatible API until the request middleware is qualified.
+  "opentelemetry-api>=1.20.0,<1.46",
   "cryptography>=43.0.0,<46",
 ]
 
